@@ -38,6 +38,21 @@ describe('sqlite admin stores', () => {
         expect((await store.getCustomerSyncObservations!({ userId }))[0]?.lastSuccessAt).toBe(2000);
     });
 
+    it('allows scoped membership changes only for enrolled identities', async () => {
+        const auth = new SqliteAuthWorkspaceStore();
+        const access = createSqliteWorkspaceAccessStore();
+        const { userId } = await auth.getOrCreateUser({ provider: 'clerk', providerUserId: 'owner' });
+        const { workspaceId } = await auth.createWorkspace({ userId, name: 'Team' });
+        const input = { workspaceId, role: 'viewer' as const, provider: 'clerk' };
+        for (const lookup of ['future-subject', 'future@example.test']) {
+            await expect(access.upsertExistingMember!({ ...input, emailOrProviderId: lookup })).rejects.toThrow(/invite/i);
+        }
+        await expect(auth.getUser({ provider: 'clerk', providerUserId: 'future-subject' })).resolves.toBeNull();
+        const { userId: member } = await auth.getOrCreateUser({ provider: 'clerk', providerUserId: 'future-subject', email: 'future@example.test' });
+        await access.upsertExistingMember!({ ...input, emailOrProviderId: 'future@example.test' });
+        expect(await access.listMembers({ workspaceId })).toContainEqual(expect.objectContaining({ userId: member, role: 'viewer' }));
+    });
+
     it('lists and manages workspace membership', async () => {
         const authStore = new SqliteAuthWorkspaceStore();
         const accessStore = createSqliteWorkspaceAccessStore();

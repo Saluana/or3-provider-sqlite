@@ -211,6 +211,17 @@ describe('SqliteAuthWorkspaceStore', () => {
             expect(role).toBe('owner');
         });
 
+        it('bounds a membership lookup to a single live workspace and denies deleted memberships', async () => {
+            const { userId } = await store.getOrCreateUser({ provider: 'clerk', providerUserId: 'member-scope' });
+            const { workspaceId } = await store.createWorkspace({ userId, name: 'Selected' });
+            await store.createWorkspace({ userId, name: 'Other workspace' });
+            const selected = (await store.listUserWorkspaces(userId)).find(row => row.id === workspaceId);
+            expect(await store.listUserWorkspaces(userId, workspaceId)).toEqual([selected]);
+            await getSqliteDb().updateTable('workspaces').set({ deleted: 1 }).where('id', '=', workspaceId).execute();
+            expect(await store.getWorkspaceRole({ userId, workspaceId })).toBeNull();
+            expect(await store.listUserWorkspaces(userId, workspaceId)).toEqual([]);
+        });
+
         it('returns null for non-member', async () => {
             const { userId: userA } = await store.getOrCreateUser({
                 provider: 'basic-auth',
@@ -498,6 +509,30 @@ describe('SqliteAuthWorkspaceStore', () => {
             });
             return { workspaceId, inviteId, email, tokenHash };
         }
+
+        // Deleted workspaces cannot admit an account. Choosing a private initial
+        // workspace must retain the team membership without selecting it.
+        it('refuses all invitation paths for a deleted workspace', async () => {
+            const invite = await createPendingInvite();
+            await getSqliteDb().updateTable('workspaces').set({ deleted: 1 }).where('id', '=', invite.workspaceId).execute();
+            const principal = { provider: 'clerk', providerUserId: 'deleted-invite' };
+            await expect(store.validateInvite(invite)).resolves.toMatchObject({ ok: false, reason: 'not_found' });
+            await expect(store.acceptInviteAndProvisionUser({ ...invite, ...principal })).resolves.toMatchObject({ ok: false });
+            const { userId } = await store.getOrCreateUser({ provider: 'clerk', providerUserId: 'existing-member' });
+            await expect(store.consumeInvite({ ...invite, acceptedUserId: userId })).resolves.toMatchObject({ ok: false });
+            await expect(store.getUser(principal)).resolves.toBeNull();
+            expect(await store.listInvites({ workspaceId: invite.workspaceId, status: 'pending' })).toHaveLength(1);
+        });
+
+        it('adds the invited membership while selecting a private initial workspace', async () => {
+            const invite = await createPendingInvite();
+            const result = await store.acceptInviteWithPersonalWorkspace({ ...invite, provider: 'clerk', providerUserId: 'new-member' });
+            if (!result.ok) throw new Error('Expected team membership');
+            expect(await store.listUserWorkspaces(result.userId)).toEqual(expect.arrayContaining([
+                expect.objectContaining({ id: invite.workspaceId, role: 'editor', isActive: false }),
+                expect.objectContaining({ id: result.personalWorkspace?.workspaceId, role: 'owner', isActive: true }),
+            ]));
+        });
 
         it('creates user and membership and consumes the invite in one transaction', async () => {
             const invite = await createPendingInvite();

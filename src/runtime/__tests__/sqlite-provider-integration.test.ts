@@ -385,6 +385,33 @@ describe('sqlite provider D1 integration', () => {
         ]);
     });
 
+    // A failed write must roll back identity as well as membership. Deleted
+    // workspaces cannot admit users. A retry after a transient failure must work.
+    it('rolls back a D1 invite admission and retries without exposing the team as the default', async () => {
+        const { userId } = await store.getOrCreateUser({ provider: 'clerk', providerUserId: 'owner' });
+        const { workspaceId } = await store.getOrCreateDefaultWorkspace(userId);
+        const principal = { provider: 'clerk', providerUserId: 'recipient' };
+        const invite = { workspaceId, email: 'recipient@example.test', tokenHash: 'd1-private-invite' };
+        await store.createInvite({ ...invite, role: 'editor', invitedByUserId: userId, expiresAt: Math.floor(Date.now() / 1000) + 600 });
+        await d1.database.prepare(`CREATE TRIGGER fixture_membership_failure BEFORE INSERT ON workspace_members
+            BEGIN SELECT RAISE(ABORT, 'fixture membership failure'); END`).run();
+        await expect(store.acceptInviteAndProvisionUser({ ...invite, ...principal })).rejects.toThrow('fixture membership failure');
+        await expect(store.getUser(principal)).resolves.toBeNull();
+        expect(await store.listInvites({ workspaceId, status: 'pending' })).toHaveLength(1);
+        await d1.database.prepare('DROP TRIGGER fixture_membership_failure').run();
+        await d1.database.prepare('UPDATE workspaces SET deleted = 1 WHERE id = ?').bind(workspaceId).run();
+        await expect(store.validateInvite(invite)).resolves.toEqual({ ok: false, reason: 'not_found' });
+        await expect(store.acceptInviteAndProvisionUser({ ...invite, ...principal })).resolves.toMatchObject({ ok: false });
+        await expect(store.consumeInvite({ ...invite, acceptedUserId: userId })).resolves.toMatchObject({ ok: false });
+        await d1.database.prepare('UPDATE workspaces SET deleted = 0 WHERE id = ?').bind(workspaceId).run();
+        const result = await store.acceptInviteWithPersonalWorkspace({ ...invite, ...principal });
+        if (!result.ok) throw new Error('Expected team membership on retry');
+        expect(await store.listUserWorkspaces(result.userId)).toEqual(expect.arrayContaining([
+            expect.objectContaining({ id: workspaceId, role: 'editor', isActive: false }),
+            expect.objectContaining({ id: result.personalWorkspace?.workspaceId, role: 'owner', isActive: true }),
+        ]));
+    });
+
     it('keeps D1 push versions contiguous and accepts invites atomically', async () => {
         const { userId } = await store.getOrCreateUser({
             provider: 'clerk',
