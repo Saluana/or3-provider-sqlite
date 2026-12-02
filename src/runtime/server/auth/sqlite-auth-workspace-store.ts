@@ -34,6 +34,9 @@ const currentMembership = `EXISTS (SELECT 1 FROM workspace_members m JOIN worksp
     WHERE m.user_id = users.id AND m.workspace_id = users.active_workspace_id AND w.deleted = 0)`;
 type TeamInviteInput = { workspaceId: string; email: string; tokenHash: string };
 type TeamInviteIdentity = { provider: string; providerUserId: string; displayName?: string };
+type TeamInviteResult = InviteProvisionResult & {
+    personalWorkspace?: { workspaceId: string; workspaceName: string };
+};
 
 export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
     constructor() {
@@ -800,11 +803,11 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
         return { ok: true, role: invite.role };
     }
 
-    acceptInviteWithPersonalWorkspace(input: TeamInviteInput & TeamInviteIdentity): Promise<InviteProvisionResult> {
+    acceptInviteWithPersonalWorkspace(input: TeamInviteInput & TeamInviteIdentity): Promise<TeamInviteResult> {
         return this.acceptInviteAndProvisionUser(input, true);
     }
 
-    async acceptInviteAndProvisionUser(input: TeamInviteInput & TeamInviteIdentity, personal = false): Promise<InviteProvisionResult> {
+    async acceptInviteAndProvisionUser(input: TeamInviteInput & TeamInviteIdentity, personal = false): Promise<TeamInviteResult> {
         if (isD1Driver()) return this.acceptTeamInviteInD1(input, input, personal);
         this.db;
         const raw = getRawDb();
@@ -1131,7 +1134,7 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
         input: TeamInviteInput,
         identity: TeamInviteIdentity | { acceptedUserId: string },
         personal = false,
-    ): Promise<InviteProvisionResult> {
+    ): Promise<TeamInviteResult> {
         const email = normalizeEmail(input.email);
         const candidate = uid();
         const privateId = personal ? uid() : undefined;

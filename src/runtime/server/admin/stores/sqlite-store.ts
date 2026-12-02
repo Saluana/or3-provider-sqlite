@@ -833,7 +833,7 @@ class SqliteAdminUserStore implements AdminUserStore {
     }
 }
 
-export function createSqliteWorkspaceAccessStore(): WorkspaceAccessStore {
+export function createSqliteWorkspaceAccessStore(): SqliteWorkspaceAccessStore {
     return new SqliteWorkspaceAccessStore();
 }
 
