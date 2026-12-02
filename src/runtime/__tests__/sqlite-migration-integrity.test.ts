@@ -40,6 +40,28 @@ describe('SQLite migration integrity boundaries', () => {
         if (result.error) throw result.error;
     }
 
+    it.each(['native', 'd1'])('upgrades and rolls back the user membership index without changing roles on %s', async driver => {
+        const d1 = driver === 'd1' ? createD1TestDatabase() : undefined;
+        try {
+            const db = await initializeSqliteDb(d1 ? { driver: 'd1', d1Database: d1.database } : { path: ':memory:' });
+            const migrationDb = db as unknown as Kysely<unknown>;
+            await migrateThrough(migrationDb, '036_sync_history_incarnation');
+            await sql`INSERT INTO users (id, created_at) VALUES ('member', 1)`.execute(db);
+            await sql`INSERT INTO workspaces (id, name, owner_user_id, created_at) VALUES ('ws', 'Team', 'member', 1)`.execute(db);
+            await sql`INSERT INTO workspace_members (id, workspace_id, user_id, role, created_at)
+                VALUES ('membership', 'ws', 'member', 'editor', 2)`.execute(db);
+            const list = () => sql`SELECT workspace_id, user_id, role FROM workspace_members WHERE user_id = 'member'`.execute(db);
+            const before = (await list()).rows;
+            await runMigrations(db);
+            const plan = await sql<{ detail: string }>`EXPLAIN QUERY PLAN SELECT workspace_id FROM workspace_members WHERE user_id = 'member'`.execute(db);
+            expect(plan.rows.some(row => row.detail.includes('SEARCH') && row.detail.includes('idx_workspace_members_user'))).toBe(true);
+            expect((await list()).rows).toEqual(before);
+            await migrateThrough(migrationDb, '036_sync_history_incarnation');
+            expect((await sql`PRAGMA index_info('idx_workspace_members_user')`.execute(db)).rows).toEqual([]);
+            expect((await list()).rows).toEqual(before);
+        } finally { d1?.close(); }
+    });
+
     it.each([
         ['005_admin_stores', "ALTER TABLE s_threads ADD COLUMN op_id TEXT NOT NULL DEFAULT ''"],
         ['006_sync_snapshots', 'ALTER TABLE device_cursors ADD COLUMN owner_user_id TEXT'],
@@ -94,7 +116,7 @@ describe('SQLite migration integrity boundaries', () => {
             expect((await sql`SELECT op_id,payload_json FROM change_log`.execute(db)).rows).toEqual([{op_id:repairedId,payload_json:'{'}]);
             expect((await sql`SELECT op_id,data_json FROM s_kv`.execute(db)).rows).toEqual([{op_id:repairedId,data_json:'{'}]);
             expect((await sql`SELECT name FROM kysely_migration WHERE name > '032_sync_observations' ORDER BY name`.execute(db)).rows).toEqual([
-                {name:'033_tool_result_operation_ids'},{name:'034_sync_intent_fingerprint'},{name:'035_sync_unavailable_records'},{name:'036_sync_history_incarnation'}]);
+                {name:'033_tool_result_operation_ids'},{name:'034_sync_intent_fingerprint'},{name:'035_sync_unavailable_records'},{name:'036_sync_history_incarnation'},{name:'037_workspace_members_by_user'}]);
             const {SqliteSyncGatewayAdapter} = await import('../server/sync/sqlite-sync-gateway-adapter');
             const {readHistoryIncarnation} = await import('../server/sync/history-incarnation');
             const page = await new SqliteSyncGatewayAdapter().pull({} as H3Event,{scope:{workspaceId:'ws'},cursor:0,limit:10,historyIncarnation:await readHistoryIncarnation()});
@@ -391,7 +413,7 @@ describe('SQLite migration integrity boundaries', () => {
             expect(getRawDb().prepare("SELECT execution_json FROM background_jobs WHERE id = 'preserved'").get())
                 .toEqual({ execution_json: '{"version":1}' });
             expect(getRawDb().prepare("SELECT name FROM kysely_migration WHERE name > '029_delegation_wait' ORDER BY name").all())
-                .toEqual([{ name: '030_storage_generations' }, { name: '031_storage_generation_uploads' }, { name: '032_sync_observations' }, { name: '033_tool_result_operation_ids' }, { name: '034_sync_intent_fingerprint' }, { name: '035_sync_unavailable_records' }, { name: '036_sync_history_incarnation' }]);
+                .toEqual([{ name: '030_storage_generations' }, { name: '031_storage_generation_uploads' }, { name: '032_sync_observations' }, { name: '033_tool_result_operation_ids' }, { name: '034_sync_intent_fingerprint' }, { name: '035_sync_unavailable_records' }, { name: '036_sync_history_incarnation' }, { name: '037_workspace_members_by_user' }]);
         } finally {
             vi.restoreAllMocks();
             await destroySqliteDb();

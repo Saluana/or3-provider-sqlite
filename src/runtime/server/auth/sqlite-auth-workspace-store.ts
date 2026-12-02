@@ -310,6 +310,7 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
             .where('workspace_members.user_id', '=', userId)
             .where('workspaces.deleted', '=', 0)
             .orderBy('workspace_members.created_at', 'asc')
+            .limit(1)
             .executeTakeFirst();
 
         if (membership) {

@@ -288,8 +288,10 @@ model execution there; ordinary sync and other D1 features are unchanged.
 
 ### Workspace store
 
+Migration 037 adds a nonunique index on `workspace_members.user_id`. Workspace lists and default-workspace recovery can look up an individual user's memberships directly. Rolling back migration 037 removes the index and preserves membership rows.
+
 - `getOrCreateUser` — maps `(provider, provider_user_id)` to internal user (idempotent)
-- `getOrCreateDefaultWorkspace` — creates first workspace + owner membership on initial login
+- `getOrCreateDefaultWorkspace` returns the active workspace when its membership is valid. It repairs a stale selection using the earliest live membership and creates a personal workspace on first login.
 - Full workspace CRUD with role-based access checks
 
 ## Backup
