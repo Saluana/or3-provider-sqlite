@@ -1,3 +1,4 @@
+import { createError } from 'h3';
 import { sql } from 'kysely';
 import type {
     AdminUserInfo,
@@ -102,12 +103,16 @@ class SqliteWorkspaceAccessStore implements WorkspaceAccessStore {
         }));
     }
 
+    upsertExistingMember(input: Parameters<SqliteWorkspaceAccessStore['upsertMember']>[0]) {
+        return this.upsertMember(input, false);
+    }
+
     async upsertMember(input: {
         workspaceId: string;
         emailOrProviderId: string;
         role: Role;
         provider?: string;
-    }) {
+    }, allowProvision = true) {
         const workspace = await this.db
             .selectFrom('workspaces')
             .select(['id', 'deleted'])
@@ -122,19 +127,22 @@ class SqliteWorkspaceAccessStore implements WorkspaceAccessStore {
         const provider = input.provider?.trim();
         const now = nowEpoch();
 
+        let users = this.db.selectFrom('users').select('id');
+        if (!allowProvision) {
+            users = users.where(eb => eb.exists(
+                eb.selectFrom('auth_accounts').select('user_id').whereRef('auth_accounts.user_id', '=', 'users.id')
+            ));
+        }
         let userId: string | null = null;
 
         if (isEmail(lookup)) {
             const normalized = normalizeEmail(lookup);
-            const existing = await this.db
-                .selectFrom('users')
-                .select('id')
-                .where('email', '=', normalized)
-                .executeTakeFirst();
+            const existing = await users.where('email', '=', normalized).executeTakeFirst();
 
             if (existing) {
                 userId = existing.id;
             } else {
+                if (!allowProvision) throw this.unknownMember();
                 userId = globalThis.crypto.randomUUID();
                 await this.db
                     .insertInto('users')
@@ -164,17 +172,14 @@ class SqliteWorkspaceAccessStore implements WorkspaceAccessStore {
             if (account) {
                 userId = account.user_id;
             } else {
-                const byUserId = await this.db
-                    .selectFrom('users')
-                    .select('id')
-                    .where('id', '=', lookup)
-                    .executeTakeFirst();
+                const byUserId = await users.where('id', '=', lookup).executeTakeFirst();
                 if (byUserId) {
                     userId = byUserId.id;
                 }
             }
 
             if (!userId) {
+                if (!allowProvision) throw this.unknownMember();
                 userId = globalThis.crypto.randomUUID();
                 await this.db
                     .insertInto('users')
@@ -229,6 +234,10 @@ class SqliteWorkspaceAccessStore implements WorkspaceAccessStore {
                 created_at: now,
             })
             .execute();
+    }
+
+    private unknownMember(): Error {
+        return createError({ statusCode: 404, statusMessage: 'Send a team invite so this person can register.' });
     }
 
     async setMemberRole(input: {
@@ -824,7 +833,7 @@ class SqliteAdminUserStore implements AdminUserStore {
     }
 }
 
-export function createSqliteWorkspaceAccessStore(): WorkspaceAccessStore {
+export function createSqliteWorkspaceAccessStore(): SqliteWorkspaceAccessStore {
     return new SqliteWorkspaceAccessStore();
 }
 

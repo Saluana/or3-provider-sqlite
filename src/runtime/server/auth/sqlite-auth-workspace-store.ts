@@ -15,7 +15,7 @@ import type {
 import type { WorkspaceRole } from '~~/app/core/hooks/hook-types';
 import { getRawDb, getSqliteDb, isD1Driver } from '../db/kysely';
 import type { SignupInvitesTable } from '../db/schema';
-import { d1All, d1Batch, d1Run } from '../db/d1';
+import { d1All, d1Batch, d1Run, type D1SqlStatement } from '../db/d1';
 
 function uid(): string {
     return globalThis.crypto.randomUUID();
@@ -28,6 +28,15 @@ function nowEpoch(): number {
 function normalizeEmail(email: string): string {
     return email.trim().toLowerCase();
 }
+
+const liveInviteWorkspace = 'EXISTS (SELECT 1 FROM workspaces WHERE id = auth_invites.workspace_id AND deleted = 0)';
+const currentMembership = `EXISTS (SELECT 1 FROM workspace_members m JOIN workspaces w ON w.id = m.workspace_id
+    WHERE m.user_id = users.id AND m.workspace_id = users.active_workspace_id AND w.deleted = 0)`;
+type TeamInviteInput = { workspaceId: string; email: string; tokenHash: string };
+type TeamInviteIdentity = { provider: string; providerUserId: string; displayName?: string };
+type TeamInviteResult = InviteProvisionResult & {
+    personalWorkspace?: { workspaceId: string; workspaceName: string };
+};
 
 export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
     constructor() {
@@ -392,8 +401,10 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
 
         const member = await db
             .selectFrom('workspace_members')
-            .select('role')
-            .where('workspace_id', '=', input.workspaceId)
+            .innerJoin('workspaces', 'workspaces.id', 'workspace_members.workspace_id')
+            .select('workspace_members.role')
+            .where('workspaces.deleted', '=', 0)
+            .where('workspace_members.workspace_id', '=', input.workspaceId)
             .where('user_id', '=', input.userId)
             .executeTakeFirst();
 
@@ -402,7 +413,8 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
     }
 
     async listUserWorkspaces(
-        userId: string
+        userId: string,
+        workspaceId?: string,
     ): Promise<
         Array<{
             id: string;
@@ -415,18 +427,12 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
     > {
         const db = this.db;
 
-        const user = await db
-            .selectFrom('users')
-            .select('active_workspace_id')
-            .where('id', '=', userId)
-            .executeTakeFirst();
-
-        const activeId = user?.active_workspace_id ?? null;
-
-        const rows = await db
+        let query = db
             .selectFrom('workspace_members')
             .innerJoin('workspaces', 'workspaces.id', 'workspace_members.workspace_id')
+            .leftJoin('users', 'users.id', 'workspace_members.user_id')
             .select([
+                'users.active_workspace_id',
                 'workspaces.id',
                 'workspaces.name',
                 'workspaces.description',
@@ -434,8 +440,9 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
                 'workspace_members.role',
             ])
             .where('workspace_members.user_id', '=', userId)
-            .where('workspaces.deleted', '=', 0)
-            .execute();
+            .where('workspaces.deleted', '=', 0);
+        if (workspaceId !== undefined) query = query.where('workspace_members.workspace_id', '=', workspaceId);
+        const rows = await query.execute();
 
         return rows.map((r) => ({
             id: r.id,
@@ -443,7 +450,7 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
             description: r.description,
             role: r.role as WorkspaceRole,
             createdAt: r.created_at,
-            isActive: r.id === activeId,
+            isActive: r.id === r.active_workspace_id,
         }));
     }
 
@@ -772,7 +779,7 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
             .prepare(
                 `SELECT role, status, email, expires_at
                  FROM auth_invites
-                 WHERE workspace_id = ? AND token_hash = ?
+                 WHERE workspace_id = ? AND token_hash = ? AND ${liveInviteWorkspace}
                  LIMIT 1`
             )
             .get(input.workspaceId, input.tokenHash) as
@@ -796,29 +803,24 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
         return { ok: true, role: invite.role };
     }
 
-    async acceptInviteAndProvisionUser(input: {
-        provider: string;
-        providerUserId: string;
-        email: string;
-        displayName?: string;
-        workspaceId: string;
-        tokenHash: string;
-    }): Promise<InviteProvisionResult> {
-        if (isD1Driver()) {
-            return this.acceptInviteAndProvisionUserInD1(input);
-        }
+    acceptInviteWithPersonalWorkspace(input: TeamInviteInput & TeamInviteIdentity): Promise<TeamInviteResult> {
+        return this.acceptInviteAndProvisionUser(input, true);
+    }
+
+    async acceptInviteAndProvisionUser(input: TeamInviteInput & TeamInviteIdentity, personal = false): Promise<TeamInviteResult> {
+        if (isD1Driver()) return this.acceptTeamInviteInD1(input, input, personal);
         this.db;
         const raw = getRawDb();
-        const now = nowEpoch();
         const normalizedEmail = normalizeEmail(input.email);
 
         return raw
             .transaction(() => {
+                const now = nowEpoch();
                 const invite = raw
                     .prepare(
                         `SELECT id, role, status, email, expires_at
                          FROM auth_invites
-                         WHERE workspace_id = ? AND token_hash = ?
+                         WHERE workspace_id = ? AND token_hash = ? AND ${liveInviteWorkspace}
                          LIMIT 1`
                     )
                     .get(input.workspaceId, input.tokenHash) as
@@ -871,6 +873,20 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
                 }
                 this.onInviteProvisionStep('user_created');
 
+                let personalWorkspace: { workspaceId: string; workspaceName: string } | undefined;
+                if (personal) {
+                    const hasActive = !createdUser && raw.prepare(`SELECT 1 FROM users WHERE id = ? AND ${currentMembership}`).get(userId);
+                    if (!hasActive) {
+                        const id = uid();
+                        const name = 'My Workspace';
+                        raw.prepare('INSERT INTO workspaces (id, name, owner_user_id, created_at) VALUES (?, ?, ?, ?)').run(id, name, userId, now);
+                        raw.prepare("INSERT INTO workspace_members (id, workspace_id, user_id, role, created_at) VALUES (?, ?, ?, 'owner', ?)").run(uid(), id, userId, now);
+                        raw.prepare('UPDATE users SET active_workspace_id = ? WHERE id = ?').run(id, userId);
+                        personalWorkspace = { workspaceId: id, workspaceName: name };
+                    }
+                } else {
+                    raw.prepare('UPDATE users SET active_workspace_id = ? WHERE id = ?').run(input.workspaceId, userId);
+                }
                 const existingMembership = raw
                     .prepare(
                         `SELECT id FROM workspace_members
@@ -889,10 +905,6 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
                          VALUES (?, ?, ?, ?, ?)`
                     ).run(uid(), input.workspaceId, userId, invite.role, now);
                 }
-                raw.prepare('UPDATE users SET active_workspace_id = ? WHERE id = ?').run(
-                    input.workspaceId,
-                    userId
-                );
                 this.onInviteProvisionStep('membership_created');
 
                 const consumed = raw.prepare(
@@ -910,6 +922,7 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
                     userId,
                     role: invite.role,
                     createdUser,
+                    ...(personalWorkspace ? { personalWorkspace } : {}),
                 };
             })
             .immediate();
@@ -938,11 +951,11 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
         // Ensure singleton initialized before raw transaction usage.
         this.db;
         const raw = getRawDb();
-        const now = nowEpoch();
         const normalized = normalizeEmail(input.email);
 
         return raw
             .transaction(() => {
+                const now = nowEpoch();
                 raw.prepare(
                     `UPDATE auth_invites
                      SET status = 'expired', updated_at = ?
@@ -956,7 +969,7 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
                         `SELECT *
                          FROM auth_invites
                          WHERE workspace_id = ?
-                           AND email = ?
+                           AND email = ? AND ${liveInviteWorkspace}
                          ORDER BY created_at ASC
                          LIMIT 1`
                     )
@@ -1099,7 +1112,7 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
         }>(
             `SELECT role, status, email, expires_at
              FROM auth_invites
-             WHERE workspace_id = ? AND token_hash = ?
+             WHERE workspace_id = ? AND token_hash = ? AND ${liveInviteWorkspace}
              LIMIT 1`,
             input.workspaceId,
             input.tokenHash
@@ -1117,220 +1130,101 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
         return { ok: true, role: invite.role };
     }
 
-    private async acceptInviteAndProvisionUserInD1(input: {
-        provider: string;
-        providerUserId: string;
-        email: string;
-        displayName?: string;
-        workspaceId: string;
-        tokenHash: string;
-    }): Promise<InviteProvisionResult> {
+    private async acceptTeamInviteInD1(
+        input: TeamInviteInput,
+        identity: TeamInviteIdentity | { acceptedUserId: string },
+        personal = false,
+    ): Promise<TeamInviteResult> {
+        const email = normalizeEmail(input.email);
+        const candidate = uid();
+        const privateId = personal ? uid() : undefined;
         const now = nowEpoch();
-        const normalizedEmail = normalizeEmail(input.email);
-        const validation = await this.validateInviteInD1({
-            workspaceId: input.workspaceId,
-            email: normalizedEmail,
-            tokenHash: input.tokenHash,
-        });
-        if (!validation.ok) return validation;
-        this.onInviteProvisionStep('invite_validated');
-
-        const [existingAccount] = await d1All<{ user_id: string }>(
-            `SELECT user_id FROM auth_accounts
-             WHERE provider = ? AND provider_user_id = ?
-             LIMIT 1`,
-            input.provider,
-            input.providerUserId
-        );
-        const { userId } = await this.getOrCreateUserInD1({
-            provider: input.provider,
-            providerUserId: input.providerUserId,
-            email: normalizedEmail,
-            displayName: input.displayName,
-        });
-        const createdUser = !existingAccount;
-        this.onInviteProvisionStep('user_created');
-
-        const results = await d1Batch([
-            {
-                sql: `UPDATE auth_invites
-                    SET status = 'accepted', accepted_at = ?, accepted_user_id = ?, updated_at = ?
-                    WHERE workspace_id = ?
-                      AND token_hash = ?
-                      AND email = ?
-                      AND status = 'pending'
-                      AND expires_at > ?`,
-                parameters: [
-                    now,
-                    userId,
-                    now,
-                    input.workspaceId,
-                    input.tokenHash,
-                    normalizedEmail,
-                    now,
-                ],
-            },
-            {
-                sql: `INSERT INTO workspace_members (
-                    id, workspace_id, user_id, role, created_at
-                )
-                SELECT ?, ?, ?, role, ?
-                FROM auth_invites
-                WHERE workspace_id = ?
-                  AND token_hash = ?
-                  AND status = 'accepted'
-                  AND accepted_user_id = ?
-                ON CONFLICT(workspace_id, user_id) DO UPDATE SET role = excluded.role`,
-                parameters: [
-                    uid(),
-                    input.workspaceId,
-                    userId,
-                    now,
-                    input.workspaceId,
-                    input.tokenHash,
-                    userId,
-                ],
-            },
-            {
-                sql: `UPDATE users SET active_workspace_id = ?
-                    WHERE id = ?
-                      AND EXISTS (
-                          SELECT 1 FROM workspace_members
-                          WHERE workspace_id = ? AND user_id = ?
-                      )`,
-                parameters: [input.workspaceId, userId, input.workspaceId, userId],
-            },
-        ]);
-        if ((results[0]?.meta?.changes ?? 0) !== 1) {
-            return this.inviteProvisionFailureInD1(input.workspaceId, normalizedEmail, input.tokenHash);
+        const principal = 'provider' in identity ? identity : null;
+        const ownerSql = principal
+            ? '(SELECT user_id FROM auth_accounts WHERE provider = ? AND provider_user_id = ?)'
+            : '?';
+        const ownerParameters = 'acceptedUserId' in identity ? [identity.acceptedUserId] : [identity.provider, identity.providerUserId];
+        const invite = [input.workspaceId, input.tokenHash, email];
+        const inviteWhere = `workspace_id = ? AND token_hash = ? AND email = ? AND ${liveInviteWorkspace}`;
+        // D1's batch is the serialization point. Validate at its start and abort
+        // the entire transaction before any identity, membership or pointer writes.
+        const statements: D1SqlStatement[] = [{
+            sql: `SELECT json_extract('{}', CASE WHEN (SELECT expires_at FROM auth_invites
+                WHERE ${inviteWhere} AND status = 'pending' ORDER BY created_at, id LIMIT 1) > unixepoch()
+                THEN '$' ELSE 'OR3_TEAM_INVITE_UNAVAILABLE' END)`,
+            parameters: invite,
+        }];
+        if (principal) {
+            statements.push({
+                sql: `INSERT INTO users (id, email, display_name, created_at)
+                    SELECT ?, ?, ?, ? WHERE ${ownerSql} IS NULL`,
+                parameters: [candidate, email, principal.displayName ?? null, now, ...ownerParameters],
+            }, {
+                sql: `INSERT INTO auth_accounts (id, user_id, provider, provider_user_id, created_at)
+                    SELECT ?, id, ?, ?, ? FROM users WHERE id = ?`,
+                parameters: [uid(), principal.provider, principal.providerUserId, now, candidate],
+            });
         }
-        this.onInviteProvisionStep('membership_created');
-        this.onInviteProvisionStep('invite_consumed');
-        return { ok: true, userId, role: validation.role, createdUser };
+        const privateWorkspaceStatement = statements.length;
+        if (privateId) {
+            statements.push({
+                sql: `INSERT INTO workspaces (id, name, owner_user_id, created_at)
+                    SELECT ?, 'My Workspace', id, ? FROM users WHERE id = ${ownerSql} AND NOT ${currentMembership}`,
+                parameters: [privateId, now, ...ownerParameters],
+            }, {
+                sql: `INSERT INTO workspace_members (id, workspace_id, user_id, role, created_at)
+                    SELECT ?, id, owner_user_id, 'owner', ? FROM workspaces WHERE id = ?`,
+                parameters: [uid(), now, privateId],
+            }, {
+                sql: `UPDATE users SET active_workspace_id = ? WHERE id = (SELECT owner_user_id FROM workspaces WHERE id = ?)`,
+                parameters: [privateId, privateId],
+            });
+        } else {
+            statements.push({
+                sql: `UPDATE users SET active_workspace_id = ? WHERE id = ${ownerSql}`,
+                parameters: [input.workspaceId, ...ownerParameters],
+            });
+        }
+        statements.push({
+            sql: `INSERT INTO workspace_members (id, workspace_id, user_id, role, created_at)
+                SELECT ?, workspace_id, ${ownerSql}, role, ? FROM auth_invites
+                WHERE ${inviteWhere} AND status = 'pending' ORDER BY created_at, id LIMIT 1
+                ON CONFLICT(workspace_id, user_id) DO UPDATE SET role = excluded.role`,
+            parameters: [uid(), ...ownerParameters, now, ...invite],
+        }, {
+            sql: `UPDATE auth_invites SET status = 'accepted', accepted_at = ?, accepted_user_id = ${ownerSql}, updated_at = ?
+                WHERE id = (SELECT id FROM auth_invites WHERE ${inviteWhere} AND status = 'pending' ORDER BY created_at, id LIMIT 1)
+                RETURNING accepted_user_id AS userId, role`,
+            parameters: [now, ...ownerParameters, now, ...invite],
+        });
+        let rows;
+        try {
+            rows = await d1Batch(statements);
+        } catch (error) {
+            if (!String(error).includes('OR3_TEAM_INVITE_UNAVAILABLE')) throw error;
+            const validation = await this.validateInviteInD1(input);
+            return validation.ok ? { ok: false, reason: 'already_used' } : validation;
+        }
+        const row = rows.at(-1)?.results?.[0] as { userId: string; role: WorkspaceRole } | undefined;
+        if (!row) throw new Error('Missing atomic invitation receipt');
+        const createdUser = row.userId === candidate;
+        const createdPrivate = privateId !== undefined && Number(rows[privateWorkspaceStatement]?.meta?.changes) === 1;
+        return { ok: true, ...row, createdUser,
+            ...(createdPrivate ? { personalWorkspace: { workspaceId: privateId, workspaceName: 'My Workspace' } } : {}) };
     }
 
-    private async consumeInviteInD1(input: {
-        workspaceId: string;
-        email: string;
-        tokenHash: string;
-        acceptedUserId: string;
-    }): Promise<
-        | { ok: true; role: WorkspaceRole }
-        | {
-              ok: false;
-              reason:
-                  | 'not_found'
-                  | 'expired'
-                  | 'revoked'
-                  | 'already_used'
-                  | 'token_mismatch';
-          }
-    > {
-        const now = nowEpoch();
-        const normalized = normalizeEmail(input.email);
-        await d1Run(
-            `UPDATE auth_invites SET status = 'expired', updated_at = ?
-             WHERE workspace_id = ?
-               AND status = 'pending'
-               AND expires_at <= ?`,
-            now,
-            input.workspaceId,
-            now
-        );
-        const [invite] = await d1All<{
-            id: string;
-            role: WorkspaceRole;
-            status: 'pending' | 'accepted' | 'revoked' | 'expired';
-            token_hash: string;
-            expires_at: number;
-        }>(
-            `SELECT * FROM auth_invites
-             WHERE workspace_id = ? AND email = ?
-             ORDER BY created_at ASC
-             LIMIT 1`,
-            input.workspaceId,
-            normalized
-        );
-        if (!invite) return { ok: false, reason: 'not_found' };
-        if (invite.status === 'revoked') return { ok: false, reason: 'revoked' };
-        if (invite.status === 'accepted') return { ok: false, reason: 'already_used' };
-        if (invite.status === 'expired' || invite.expires_at <= now) {
-            return { ok: false, reason: 'expired' };
+    private async consumeInviteInD1(input: TeamInviteInput & { acceptedUserId: string }) {
+        const result = await this.acceptTeamInviteInD1(input, { acceptedUserId: input.acceptedUserId });
+        if (!result.ok) {
+            if (result.reason === 'email_mismatch') return { ok: false as const, reason: 'not_found' as const };
+            if (result.reason === 'not_found') {
+                const [known] = await d1All(`SELECT 1 FROM auth_invites WHERE workspace_id = ? AND email = ? AND ${liveInviteWorkspace} LIMIT 1`,
+                    input.workspaceId, normalizeEmail(input.email));
+                if (known) return { ok: false as const, reason: 'token_mismatch' as const };
+            }
+            return { ok: false as const, reason: result.reason };
         }
-        if (invite.token_hash !== input.tokenHash) {
-            return { ok: false, reason: 'token_mismatch' };
-        }
-
-        const results = await d1Batch([
-            {
-                sql: `UPDATE auth_invites
-                    SET status = 'accepted', accepted_at = ?, accepted_user_id = ?, updated_at = ?
-                    WHERE id = ? AND status = 'pending' AND token_hash = ?`,
-                parameters: [
-                    now,
-                    input.acceptedUserId,
-                    now,
-                    invite.id,
-                    input.tokenHash,
-                ],
-            },
-            {
-                sql: `INSERT INTO workspace_members (
-                    id, workspace_id, user_id, role, created_at
-                )
-                SELECT ?, ?, ?, role, ?
-                FROM auth_invites
-                WHERE id = ?
-                  AND status = 'accepted'
-                  AND accepted_user_id = ?
-                ON CONFLICT(workspace_id, user_id) DO UPDATE SET role = excluded.role`,
-                parameters: [
-                    uid(),
-                    input.workspaceId,
-                    input.acceptedUserId,
-                    now,
-                    invite.id,
-                    input.acceptedUserId,
-                ],
-            },
-            {
-                sql: `UPDATE users SET active_workspace_id = ?
-                    WHERE id = ?
-                      AND EXISTS (
-                          SELECT 1 FROM workspace_members
-                          WHERE workspace_id = ? AND user_id = ?
-                      )`,
-                parameters: [
-                    input.workspaceId,
-                    input.acceptedUserId,
-                    input.workspaceId,
-                    input.acceptedUserId,
-                ],
-            },
-        ]);
-        if ((results[0]?.meta?.changes ?? 0) !== 1) {
-            const [latest] = await d1All<{
-                status: 'pending' | 'accepted' | 'revoked' | 'expired';
-            }>('SELECT status FROM auth_invites WHERE id = ?', invite.id);
-            if (!latest) return { ok: false, reason: 'not_found' };
-            if (latest.status === 'revoked') return { ok: false, reason: 'revoked' };
-            if (latest.status === 'accepted') return { ok: false, reason: 'already_used' };
-            return { ok: false, reason: 'expired' };
-        }
-        return { ok: true, role: invite.role };
-    }
-
-    private async inviteProvisionFailureInD1(
-        workspaceId: string,
-        email: string,
-        tokenHash: string
-    ): Promise<InviteProvisionResult> {
-        const validation = await this.validateInviteInD1({
-            workspaceId,
-            email,
-            tokenHash,
-        });
-        return validation.ok ? { ok: false, reason: 'already_used' } : validation;
+        return { ok: true as const, role: result.role };
     }
 }
 
