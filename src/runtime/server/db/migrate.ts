@@ -83,6 +83,7 @@ import * as m034 from './migrations/034_sync_intent_fingerprint';
 
 import * as m035 from './migrations/035_sync_unavailable_records';
 import * as m036 from './migrations/036_sync_history_incarnation';
+import * as m037 from './migrations/037_workspace_members_by_user';
 import { readHistoryIncarnation } from '../sync/history-incarnation';
 
 const migrations: Record<string, Migration> = {
@@ -121,7 +122,8 @@ const migrations: Record<string, Migration> = {
     '033_tool_result_operation_ids': m033,
     '034_sync_intent_fingerprint': m034,
     '035_sync_unavailable_records': m035,
-    '036_sync_history_incarnation': m036
+    '036_sync_history_incarnation': m036,
+    '037_workspace_members_by_user': m037,
 };
 
 class StaticMigrationProvider implements MigrationProvider {

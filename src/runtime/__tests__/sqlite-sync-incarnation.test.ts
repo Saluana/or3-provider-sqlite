@@ -145,7 +145,7 @@ describe.each(['native','d1'])('%s history incarnation',driver=>{
         expect(await rotate()).not.toBe(next);
     });
     it('resumes initial migration atomically and preserves a committed singleton on ledger retry',async()=>{
-        await execute("DELETE FROM kysely_migration WHERE name='036_sync_history_incarnation'");
+        await execute("DELETE FROM kysely_migration WHERE name >= '036_sync_history_incarnation'");
         await execute('DROP TABLE sync_history');
         await execute("INSERT INTO sync_snapshots VALUES ('pre-contract',?,1,'[]',1,9999999999)",scope.workspaceId);
         await execute("INSERT INTO device_cursors (id,workspace_id,device_id,owner_user_id,last_seen_version,updated_at) VALUES ('old',?,'test','owner',100,1)",scope.workspaceId);
@@ -161,7 +161,7 @@ describe.each(['native','d1'])('%s history incarnation',driver=>{
         expect(await rows('SELECT * FROM sync_snapshots')).toEqual([]);
         expect(await rows('SELECT * FROM device_cursors')).toEqual([]);
         // Crash after D1 initialization commit but before the migration ledger.
-        await execute("DELETE FROM kysely_migration WHERE name='036_sync_history_incarnation'");
+        await execute("DELETE FROM kysely_migration WHERE name >= '036_sync_history_incarnation'");
         const fresh=await adapter.snapshot(event,{scope,pageSize:1,historyIncarnation:committed});
         await runMigrations(db);
         expect(await adapter.getHistoryIncarnation(event,scope)).toBe(committed);
