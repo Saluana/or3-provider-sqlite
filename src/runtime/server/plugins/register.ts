@@ -8,6 +8,7 @@
 import { defineNitroPlugin } from 'nitropack/runtime/plugin';
 import { registerAuthWorkspaceStore } from '~~/server/auth/store/registry';
 import { registerProviderAdminAdapter } from '~~/server/admin/providers/registry';
+import { createWorkspaceTemplateStore } from '../admin/stores/workspace-templates';
 import { registerAdminStoreProvider } from '~~/server/admin/stores/registry';
 import { registerSyncGatewayAdapter } from '~~/server/sync/gateway/registry';
 import { registerWebhookStore } from '~~/server/utils/webhooks/store/registry';
@@ -122,9 +123,10 @@ export default defineNitroPlugin(async (nitroApp) => {
         );
     }
 
-    registerAdminStoreProvider({
+    const adminStores = {
         id: SQLITE_PROVIDER_ID,
         createWorkspaceAccessStore: createSqliteWorkspaceAccessStore,
+        createWorkspaceTemplateStore,
         createWorkspaceSettingsStore: createSqliteWorkspaceSettingsStore,
         createAdminUserStore: createSqliteAdminUserStore,
         getCapabilities: () => ({
@@ -134,7 +136,8 @@ export default defineNitroPlugin(async (nitroApp) => {
             supportsWorkspaceManagement: driver !== 'd1',
             supportsDeploymentAdminGrants: driver !== 'd1',
         }),
-    });
+    };
+    registerAdminStoreProvider(adminStores);
 
     registerProviderAdminAdapter(sqliteSyncAdminAdapter);
 

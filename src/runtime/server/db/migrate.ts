@@ -86,6 +86,8 @@ import * as m036 from './migrations/036_sync_history_incarnation';
 import * as m037 from './migrations/037_workspace_members_by_user';
 import { readHistoryIncarnation } from '../sync/history-incarnation';
 
+import * as m038 from './migrations/038_workspace_templates';
+
 const migrations: Record<string, Migration> = {
     '001_init': m001,
     '002_sync_tables': m002,
@@ -124,6 +126,7 @@ const migrations: Record<string, Migration> = {
     '035_sync_unavailable_records': m035,
     '036_sync_history_incarnation': m036,
     '037_workspace_members_by_user': m037,
+    '038_workspace_templates': m038,
 };
 
 class StaticMigrationProvider implements MigrationProvider {
