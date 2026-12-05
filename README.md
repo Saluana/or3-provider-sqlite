@@ -568,3 +568,7 @@ Both runs retained every log/canonical row, finished ledger 36 and invalidated t
 ### Files and Projects folders
 
 On OR3 Chat hosts that support Files and Projects folders, this provider syncs folder names and item locations as ordinary workspace KV records.
+
+## Workspace signup templates
+
+The provider stores private template publication and setup records for OR3 workspace signup templates.
