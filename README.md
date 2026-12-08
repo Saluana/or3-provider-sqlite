@@ -68,6 +68,14 @@ wake its ordinary sync pull immediately when the counter changes and use a
 one-minute safety pull while connected. Last-listener teardown stops the timer;
 unsupported notification routes retain normal gateway polling.
 
+Set `OR3_SQLITE_WAKE_RESEARCH=1` (off by default) to bring that read forward to
+about 80 ms after a committed sync push. Only the first change after a quiet
+two seconds arrives early; under continuous edits changes are still announced
+at most once every two seconds, because each one costs every open device a pull
+and a cursor update against the host's per-user limits. The wake is in-process
+only: Cloudflare D1, other processes and server-side background writes keep the
+ordinary two-second read.
+
 Background chat admissions emit the existing thread and user-message create hooks after commit when those rows are newly created. Replayed admissions do not emit them again; hook delivery failures do not fail admission.
 
 ## Atomic webhook registration quotas

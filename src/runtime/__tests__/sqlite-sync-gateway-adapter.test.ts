@@ -110,6 +110,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+    vi.unstubAllEnvs();
     await destroySqliteDb();
     d1TestDatabase?.close();
     d1TestDatabase = undefined;
@@ -740,6 +741,112 @@ describe('SqliteSyncGatewayAdapter', () => {
             },
         });
     });
+    it('coalesces committed SQLite push wakeups without waiting for the fallback timer', async () => {
+        vi.stubEnv('OR3_SQLITE_WAKE_RESEARCH','1');
+        const notices: number[] = [];
+        const errors: unknown[] = [];
+        const stop = await adapter.watchVersion(stubEvent, {workspaceId:WORKSPACE_ID},
+            x=>notices.push(x.version), x=>errors.push(x));
+        try {
+            await vi.waitFor(()=>expect(notices).toEqual([0]),{timeout:600});
+            const start=Date.now();
+            const h=await readHistoryIncarnation();
+            const first=makeOp({tableName:'posts',pk:'wake-post-a'});
+            const second=makeOp({tableName:'posts',pk:'wake-post-b'});
+            await adapter.push(stubEvent,{...makeBatch([first]),historyIncarnation:h});
+            await adapter.push(stubEvent,{...makeBatch([second]),historyIncarnation:h});
+            await vi.waitFor(()=>expect(notices).toEqual([0,2]),{timeout:600,interval:15});
+            const elapsed=Date.now()-start;
+            expect(elapsed).toBeLessThan(600);
+            await adapter.push(stubEvent,{...makeBatch([second]),historyIncarnation:h});
+            await new Promise(resolve=>setTimeout(resolve,120));
+            expect(notices).toEqual([0,2]);
+            expect(errors).toEqual([]);
+            // This update bypasses the wrapper; the original safety scan still sees it.
+            setWorkspaceVersion(3);
+            await vi.waitFor(()=>expect(notices).toEqual([0,2,3]),{timeout:2600,interval:30});
+        }finally{stop();}
+    },5000);
+
+    it('does not wake other workspaces, failed commits or disposed listeners', async () => {
+        vi.stubEnv('OR3_SQLITE_WAKE_RESEARCH','1');
+        const a:number[]=[]; const b:number[]=[];
+        const stopA=await adapter.watchVersion(stubEvent,{workspaceId:WORKSPACE_ID},x=>a.push(x.version),()=>{});
+        const stopB=await adapter.watchVersion(stubEvent,{workspaceId:'other-wake-workspace'},x=>b.push(x.version),()=>{});
+        const raw=getRawDb();
+        try {
+            await vi.waitFor(()=>{expect(a).toEqual([0]);expect(b).toEqual([0]);},{timeout:600});
+            const h=await readHistoryIncarnation();
+            raw.exec(`CREATE TEMP TRIGGER reject_wake BEFORE INSERT ON change_log
+                BEGIN SELECT RAISE(ABORT,'test rejected journal write'); END`);
+            await expect(adapter.push(stubEvent,{...makeBatch([makeOp({tableName:'posts',pk:'rejected-wake'})]),historyIncarnation:h})).rejects.toThrow('test rejected journal write');
+            raw.exec('DROP TRIGGER reject_wake');
+            await adapter.push(stubEvent,{scope:{workspaceId:'other-wake-workspace'},
+                ops:[makeOp({tableName:'posts',pk:'other-wake'})],historyIncarnation:h});
+            await vi.waitFor(()=>expect(b).toEqual([0,1]),{timeout:600,interval:15});
+            expect(a).toEqual([0]);
+            await adapter.push(stubEvent,{...makeBatch([makeOp({tableName:'posts',pk:'disposed-wake'})]),historyIncarnation:h});
+            stopA();
+            const fresh:number[]=[];
+            const stopFresh=await adapter.watchVersion(stubEvent,{workspaceId:WORKSPACE_ID},x=>fresh.push(x.version),()=>{});
+            try {
+                await vi.waitFor(()=>expect(fresh).toEqual([1]),{timeout:600,interval:15});
+                await new Promise(resolve=>setTimeout(resolve,120));
+                expect(a).toEqual([0]);expect(b).toEqual([0,1]);
+            }finally{stopFresh();}
+        }finally{raw.exec('DROP TRIGGER IF EXISTS reject_wake');stopA();stopB();}
+    },3000);
+
+    // Every delivered change costs each open device one pull and one cursor
+    // update, both rate limited per user, so a wake may only arrive earlier
+    // than the two-second poll, never more often.
+    it('wakes early after a pause but never notifies more often than the poll', async () => {
+        vi.stubEnv('OR3_SQLITE_WAKE_RESEARCH','1');
+        vi.useFakeTimers();
+        const notices:Array<{version:number;at:number}>=[];
+        const historyIncarnation=await readHistoryIncarnation();
+        let version=0;
+        const edit=()=>adapter.push(stubEvent,{...makeBatch([makeOp({tableName:'posts',pk:'paced-wake-'+(++version)})]),historyIncarnation});
+        const stop=await adapter.watchVersion(stubEvent,{workspaceId:WORKSPACE_ID},x=>notices.push({version:x.version,at:Date.now()}),()=>{});
+        try {
+            await vi.advanceTimersByTimeAsync(500);
+            expect(notices.map(x=>x.version)).toEqual([0]);
+            for (const [count,interval] of [[55,1100],[40,250],[100,40]] as const) {
+                notices.length=0;
+                const started=Date.now();
+                for(let i=0;i<count;i++){ await edit(); await vi.advanceTimersByTimeAsync(interval); }
+                // The first change after a pause is prompt even while writes continue.
+                expect(notices[0]!.at-started).toBeLessThanOrEqual(100);
+                for(let i=1;i<notices.length;i++) expect(notices[i]!.at-notices[i-1]!.at).toBeGreaterThanOrEqual(1999);
+                // Sustained writes are still delivered at the poll cadence, not starved.
+                expect(notices.length).toBeGreaterThanOrEqual(Math.floor(count*interval/2100));
+                await vi.advanceTimersByTimeAsync(2000);
+                expect(notices.at(-1)!.version).toBe(version);
+                await vi.advanceTimersByTimeAsync(3300);
+            }
+        } finally { stop(); vi.useRealTimers(); }
+    });
+
+    it('keeps delivering on time when the system clock steps back', async () => {
+        vi.stubEnv('OR3_SQLITE_WAKE_RESEARCH','1');
+        vi.useFakeTimers();
+        const notices:number[]=[];
+        const historyIncarnation=await readHistoryIncarnation();
+        const edit=(pk:string)=>adapter.push(stubEvent,{...makeBatch([makeOp({tableName:'posts',pk})]),historyIncarnation});
+        const stop=await adapter.watchVersion(stubEvent,{workspaceId:WORKSPACE_ID},x=>notices.push(x.version),()=>{});
+        try {
+            await vi.advanceTimersByTimeAsync(0);
+            await edit('clock-a');
+            await vi.advanceTimersByTimeAsync(100);
+            expect(notices).toEqual([0,1]);
+            await vi.advanceTimersByTimeAsync(2500);
+            vi.setSystemTime(Date.now()-3_600_000);
+            await edit('clock-b');
+            await vi.advanceTimersByTimeAsync(2000);
+            expect(notices).toEqual([0,1,2]);
+        } finally { stop(); vi.useRealTimers(); }
+    });
+
     describe('push', () => {
         it('assigns monotonic server versions', async () => {
             const op1 = makeOp({ tableName: 'threads', pk: 't-1' });

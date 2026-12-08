@@ -1005,11 +1005,19 @@ async function currentWinnerD1(
     return winner;
 }
 
+/** How often a watched workspace's version counter is read. */
+const VERSION_POLL_MS = 2000;
+/** Short wait after a commit so a burst of pushes is announced together. */
+const VERSION_WAKE_MS = 80;
+/** Monotonic, so a system clock step cannot postpone the poll. */
+const monotonicNow = () => globalThis.performance.now();
+
 export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
     id = 'sqlite';
     private versionWatchers = new Map<string, {
         listeners: Map<(position: {historyIncarnation:string;version:number}) => void, (error: unknown) => void>;
         position?: {historyIncarnation:string;version:number}; timer?: ReturnType<typeof setTimeout>; running: boolean;
+        pollAt: number; changedAt: number; wake?: () => void;
     }>();
 
     async watchVersion(event: H3Event, scope: { workspaceId: string }, onVersion: (position: {historyIncarnation:string;version:number}) => void,
@@ -1017,12 +1025,18 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         await assertWorkspaceScopeAuthorized(event, scope.workspaceId);
         let watcher = this.versionWatchers.get(scope.workspaceId);
         if (!watcher) {
-            watcher = { listeners: new Map(), running: false };
+            watcher = { listeners: new Map(), running: false, pollAt: 0, changedAt: -VERSION_POLL_MS };
             this.versionWatchers.set(scope.workspaceId, watcher);
         }
         const current = watcher;
         current.listeners.set(onVersion, onError);
         if (current.position) onVersion(current.position);
+        const schedule = (delay: number) => {
+            if (current.timer) clearTimeout(current.timer);
+            current.pollAt = monotonicNow() + delay;
+            current.timer = setTimeout(() => { void poll(); }, delay);
+            current.timer.unref?.();
+        };
         const poll = async () => {
             if (current.running || this.versionWatchers.get(scope.workspaceId) !== current) return;
             current.running = true;
@@ -1039,6 +1053,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                     return;
                 }
                 if (current.position?.version !== row.version) {
+                    if (current.position) current.changedAt = monotonicNow();
                     current.position = row;
                     for (const notify of [...current.listeners.keys()]) notify(row);
                 }
@@ -1046,9 +1061,17 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                 for (const fail of [...current.listeners.values()]) fail(error);
             } finally { current.running = false; }
             if (this.versionWatchers.get(scope.workspaceId) === current && current.listeners.size) {
-                current.timer = setTimeout(() => { void poll(); }, 2000);
-                current.timer.unref?.();
+                schedule(VERSION_POLL_MS);
             }
+        };
+        // Bring the next poll forward after a commit. Each delivered change costs
+        // every open device a pull and a cursor update, so changes are never
+        // delivered closer together than the poll itself would deliver them.
+        current.wake ??= () => {
+            if (current.running) return; // The poll that follows is at most one interval away.
+            const now = monotonicNow();
+            const wakeAt = Math.max(now + VERSION_WAKE_MS, current.changedAt + VERSION_POLL_MS);
+            if (wakeAt < current.pollAt) schedule(wakeAt - now);
         };
         if (!current.running && !current.timer) void poll();
         return () => {
@@ -2072,6 +2095,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
 
         const uniqueResults: PushResult['results'] = [];
         let finalServerVersion = 0;
+        let advancedVersion = false;
         const hookEmissions: HookEmission[] = [];
 
         const runTx = raw.transaction(() => {
@@ -2187,6 +2211,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                 ).run(workspaceId, uniqueNewOpIds.size);
             }
 
+            advancedVersion = uniqueNewOpIds.size > 0;
             finalServerVersion = baseVersion + uniqueNewOpIds.size;
 
             // Prepared statements for hot-path inserts/upserts
@@ -2475,6 +2500,9 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
 
         // Run with IMMEDIATE to prevent concurrent version allocation races
         runTx.immediate();
+        // Opt-in, and only after the commit: the watcher re-reads the version and
+        // incarnation itself, so a missed wake just leaves the normal poll.
+        if (advancedVersion && process.env.OR3_SQLITE_WAKE_RESEARCH === '1') this.versionWatchers.get(workspaceId)?.wake?.();
 
         for (const result of uniqueResults) {
             for (const index of indicesByOpId.get(result.opId) ?? []) {
