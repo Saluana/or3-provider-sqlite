@@ -59,6 +59,57 @@ describe.each(['native', 'd1'])('%s matched sync contract', driver => {
             .run(legacy.pk,scope.workspaceId,JSON.stringify(legacy.payload),legacy.stamp.hlc,legacy.stamp.opId);
         expect((await adapter.push(event, { historyIncarnation: await readHistoryIncarnation(), scope, ops: [legacy] })).results[0]).toMatchObject({ success: true, serverVersion: 1 });
     });
+    it('reports the exact first-page total for the selected capture, including markers and tombstones', async () => {
+        const historyIncarnation = await readHistoryIncarnation();
+        const request = { historyIncarnation, scope, tables: ['kv'], pageSize: 1 };
+        expect(await adapter.snapshot(event, request)).toMatchObject({ totalRecords: 0, nextPageToken: null });
+        const removed = { ...op('gone'), operation: 'delete' as const, payload: undefined };
+        const result = await adapter.push(event, { historyIncarnation, scope, ops: [op('healthy'), op('corrupt'), removed] });
+        expect(result.results.map(row => row.success)).toEqual([true, true, true]);
+        await raw.prepare("UPDATE s_kv SET data_json = '{bad' WHERE id = 'corrupt'").run();
+        await raw.prepare(`INSERT INTO s_kv (id,workspace_id,data_json,clock,hlc,op_id,deleted,updated_at)
+            VALUES ('foreign','other-workspace','{}',1,'legacy:1',?,0,1)`).run(randomUUID());
+
+        const captured = await adapter.snapshot(event, request);
+        expect(captured.totalRecords).toBe(3);
+        expect(captured.nextPageToken).not.toBeNull();
+        // Live writes after the first page cannot change this capture's total.
+        await adapter.push(event, { historyIncarnation, scope, ops: [op('later')] });
+        const pages = [captured];
+        while (pages.at(-1)!.nextPageToken) {
+            const page = await adapter.snapshot(event, { ...request, pageToken: pages.at(-1)!.nextPageToken! });
+            expect(page).not.toHaveProperty('totalRecords');
+            pages.push(page);
+            expect(pages.length).toBeLessThanOrEqual(3);
+        }
+        expect(pages.reduce((sum, page) => sum + page.items.length + (page.unavailable?.length ?? 0), 0)).toBe(captured.totalRecords);
+        expect(pages.flatMap(page => page.items).map(entry => [entry.pk, entry.kind])).toEqual([
+            ['gone', 'tombstone'], ['healthy', 'row'],
+        ]);
+        expect(pages.flatMap(page => page.unavailable ?? []).map(entry => entry.pk)).toEqual(['corrupt']);
+        expect(await adapter.backupSnapshot(event, request)).not.toHaveProperty('totalRecords');
+    });
+
+    it.skipIf(driver !== 'd1')('continues normally when D1 omits or corrupts its capture write-count metadata', async () => {
+        const historyIncarnation = await readHistoryIncarnation();
+        await adapter.push(event, { historyIncarnation, scope, ops: [op('one'), op('two')] });
+        const batch = d1!.database.batch.bind(d1!.database);
+        for (const meta of [undefined, { changes: -1 }, { changes: 0.25 }, { changes: Number.MAX_SAFE_INTEGER }]) {
+            const spy = vi.spyOn(d1!.database, 'batch').mockImplementation(async statements => {
+                const result = await batch(statements);
+                return result.map((entry, index) => index >= 3 ? { ...entry, meta } : entry);
+            });
+            try {
+                const page = await adapter.snapshot(event, { historyIncarnation, scope, tables: ['kv'], pageSize: 1 });
+                expect(page).not.toHaveProperty('totalRecords');
+                expect(page.items.map(entry => entry.pk)).toEqual(['one']);
+                expect(page.nextPageToken).not.toBeNull();
+            } finally {
+                spy.mockRestore();
+            }
+        }
+    });
+
     it('preserves exact legacy delete intent on lost-ACK replay', async () => {
         const legacy = {...op('deleted'),operation:'delete' as const,payload:{deletedAt:123,extensionKey:'original'}};
         await raw.prepare(`INSERT INTO change_log (id,workspace_id,server_version,table_name,pk,op,payload_json,clock,hlc,device_id,op_id,created_at)
@@ -475,6 +526,7 @@ describe.each(['native', 'd1'])('%s matched sync contract', driver => {
         expect(pull.unavailable?.map(marker=>marker.pk)).toEqual(['mine']);
         const page = await adapter.snapshot(alice,{ historyIncarnation: await readHistoryIncarnation(),scope,tables:['notifications'],pageSize:10});
         expect(page.items).toEqual([]);expect(page.unavailable?.map(marker=>marker.pk)).toEqual(['mine']);
+        expect(page.totalRecords).toBe(1);
         expect(await raw.prepare('SELECT count(*) AS n FROM sync_unavailable_records').get()).toEqual({n:5});
     });
 
