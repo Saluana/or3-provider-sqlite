@@ -338,6 +338,12 @@ function safeVersionEnd(base: number, count: number): number {
     return end;
 }
 
+function admissionReceiptId(actor: CanonicalHistoryActor,
+    identity: Pick<ChatGenerationAdmissionEnvelope, 'admissionId' | 'generationId' | 'messageId' | 'threadId'>) {
+    return 'admission:' + createHash('sha256').update(JSON.stringify([actor.userId, actor.workspaceId,
+        identity.admissionId, identity.generationId, identity.threadId, identity.messageId])).digest('hex');
+}
+
 function backgroundHistoryOpId(
     admission: Pick<ChatGenerationAdmissionEnvelope, 'workspaceId' | 'generationId'>,
     stage: 'thread' | 'user' | 'assistant' | 'finalize'
@@ -1142,15 +1148,22 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         return getSqliteDb();
     }
 
+    private requireCanonicalReader(raw: ReturnType<typeof getRawDb>, actor: CanonicalHistoryActor): string {
+        const membership = raw.prepare(`SELECT m.role FROM workspace_members m JOIN workspaces w ON w.id = m.workspace_id
+            WHERE m.workspace_id = ? AND m.user_id = ? AND COALESCE(w.deleted, 0) = 0`)
+            .get(actor.workspaceId, actor.userId) as { role: string } | undefined;
+        if (!membership || !['owner', 'editor', 'viewer'].includes(membership.role))
+            throw Object.assign(new Error('Forbidden canonical history actor'), { code: 'FORBIDDEN' });
+        return membership.role;
+    }
+
     async readChatHistory(actor: CanonicalHistoryActor, query: CanonicalChatQuery, signal?: AbortSignal): Promise<CanonicalChatReadResult> {
         validateCanonicalChatQuery(query);
         signal?.throwIfAborted();
         if (isD1Driver()) return { status: 'scope_incomplete' };
         const raw = getRawDb();
         const result = raw.transaction(() => {
-            const membership = raw.prepare(`SELECT m.role FROM workspace_members m JOIN workspaces w ON w.id = m.workspace_id
-                WHERE m.workspace_id = ? AND m.user_id = ? AND COALESCE(w.deleted, 0) = 0`).get(actor.workspaceId, actor.userId) as { role: string } | undefined;
-            if (!membership || !['owner', 'editor', 'viewer'].includes(membership.role)) throw new Error('Forbidden canonical history actor');
+            this.requireCanonicalReader(raw, actor);
             const counter = raw.prepare('SELECT value FROM server_version_counter WHERE workspace_id = ?').get(actor.workspaceId) as { value: number } | undefined;
             const revision = String(counter?.value ?? 0);
             type StoredRow = { id: string; data_json: string; clock: number; deleted: number };
@@ -1215,6 +1228,27 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         }
     }
 
+    async hasSettledChatGeneration(actor: CanonicalHistoryActor,
+        identity: Pick<ChatGenerationAdmissionEnvelope, 'admissionId' | 'generationId' | 'messageId' | 'threadId'>,
+        admission?: ChatGenerationAdmissionEnvelope): Promise<boolean> {
+        const raw = getRawDb();
+        return raw.transaction(() => {
+            const role = this.requireCanonicalReader(raw, actor);
+            const receipt = raw.prepare(`SELECT a.id, a.fingerprint FROM background_generation_receipts a
+                JOIN background_generation_receipts f USING (workspace_id, generation_id)
+                WHERE a.workspace_id = ? AND a.generation_id = ? AND a.stage = 'admission' AND f.stage = 'finalization'`)
+                .get(actor.workspaceId, identity.generationId) as { id: string; fingerprint: string } | undefined;
+            if (!receipt) return false;
+            // Older receipts lack an actor-bound key, so a writer must supply
+            // the complete original envelope for their fingerprint to match.
+            const legacyWriteReplay = admission && role !== 'viewer' && !receipt.id.startsWith('admission:');
+            if (receipt.id !== admissionReceiptId(actor, identity) && !legacyWriteReplay) return false;
+            if (admission && receipt.fingerprint !== createHash('sha256').update(stableJson(admission)).digest('hex'))
+                throw Object.assign(new Error('Conflicting background admission replay'), { code: 'CONFLICT' });
+            return true;
+        })();
+    }
+
     async admitChatGeneration(
         actor: CanonicalHistoryActor,
         input: ChatGenerationAdmissionEnvelope
@@ -1232,21 +1266,23 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
             this.assertCanonicalActor(actor);
             const receipt = raw
                 .prepare(
-                    `SELECT fingerprint, outcome, server_version
+                    `SELECT id, fingerprint, outcome, server_version
                      FROM background_generation_receipts
                      WHERE workspace_id = ? AND generation_id = ? AND stage = 'admission'`
                 )
                 .get(admission.workspaceId, admission.generationId) as
-                | { fingerprint: string; outcome: string; server_version: number | null }
+                | { id: string; fingerprint: string; outcome: string; server_version: number | null }
                 | undefined;
             if (receipt) {
-                if (receipt.fingerprint !== fingerprint) {
+                if (receipt.fingerprint !== fingerprint || (receipt.id.startsWith('admission:') && receipt.id !== admissionReceiptId(actor, admission))) {
                     throw Object.assign(new Error('Conflicting background admission replay'), { code: 'CONFLICT' });
                 }
                 return {
                     status: 'admitted' as const,
                     replayed: true,
                     serverVersion: receipt.server_version ?? 0,
+                    ...(raw.prepare("SELECT 1 FROM background_generation_receipts WHERE workspace_id = ? AND generation_id = ? AND stage = 'finalization'")
+                        .get(admission.workspaceId, admission.generationId) ? { settled: true as const } : {}),
                 };
             }
 
@@ -1391,7 +1427,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                  (id, workspace_id, generation_id, stage, fingerprint, outcome,
                   server_version, created_at)
                  VALUES (?, ?, ?, 'admission', ?, 'admitted', ?, ?)`
-            ).run(uid(), admission.workspaceId, admission.generationId, fingerprint, finalVersion, now);
+            ).run(admissionReceiptId(actor, admission), admission.workspaceId, admission.generationId, fingerprint, finalVersion, now);
             return { status: 'admitted' as const, replayed: false, serverVersion: finalVersion };
         }).immediate();
         for (const emission of hookEmissions) {

@@ -220,6 +220,14 @@ Version `0.0.11` skips workspace-store registration when sync, Connect and
 background jobs are all disabled, causing Chat to exit before listening.
 Upgrade the provider; conversation transfer can remain disabled.
 
+Chat jobs preserve the committed text and reasoning when a worker loses its lease
+after a model dispatch. The existing Continue action can extend the saved prefix.
+An active worker settles a Stop request after cancelling its upstream reader.
+Canonical admission and finalization receipts identify completed requests after
+job retention expires. Admission and worker claims enforce per-workspace capacity
+alongside the global and per-user limits. Set `OR3_BACKGROUND_MAX_JOBS_PER_WORKSPACE`
+in OR3 Chat to change the default of 10.
+
 SQLite background jobs also persist mixed-runtime tool handoffs. Browser-only
 calls are atomically claimed and settled in `execution_json`; parked calls are
 excluded from worker claims until their browser result makes the job runnable.

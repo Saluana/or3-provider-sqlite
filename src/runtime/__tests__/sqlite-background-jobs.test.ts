@@ -630,6 +630,15 @@ describe('SQLite durable request usage', () => {
         expect(result.results[0]).not.toHaveProperty('content');
     });
 
+    async function stopLeasedChild(jobId: string) {
+        expect(await provider.abortJob(jobId, params.userId)).toBe(true);
+        const job = await provider.getJob(jobId, params.userId);
+        expect(job?.status).toBe('streaming');
+        expect(await provider.checkJobAborted(jobId)).toBe(true);
+        expect(await provider.saveTerminalSnapshot(jobId, { status: 'aborted', content: job!.content,
+            reasoning: job!.reasoning, toolCalls: job!.tool_calls, completedAt: Date.now() }, 'child-worker')).toBe(true);
+    }
+
     it.each([
         { outcome: 'unknown', deleted: true }, { outcome: 'failed', deleted: true }, { outcome: 'stopped', deleted: true },
         { outcome: 'unknown', deleted: false }, { outcome: 'failed', deleted: false }, { outcome: 'stopped', deleted: false },
@@ -642,7 +651,7 @@ describe('SQLite durable request usage', () => {
             expect(await reconcileBackgroundJobHistory(provider, (await provider.getJob(admitted.jobId, params.userId))!)).toBe('ready');
             await provider.claimJob(admitted.jobId, 'child-worker', Date.now(), Date.now() + 60_000);
             if (outcome === 'unknown') await provider.beginDelegationDispatch(admitted.jobId, 'child-worker');
-            if (outcome === 'stopped') await provider.abortJob(admitted.jobId, params.userId);
+            if (outcome === 'stopped') await stopLeasedChild(admitted.jobId);
             else {
                 const code = outcome === 'unknown' ? 'ERR_MODEL_OUTCOME_UNKNOWN' : 'ERR_STREAM_FAILURE';
                 const error = serializeError(Object.assign(new Error('Fixture error'), { code, retryable: false }));
@@ -689,7 +698,7 @@ describe('SQLite durable request usage', () => {
             expect(await provider.claimJob(admitted.jobId, 'child-worker', Date.now(), Date.now() + 60_000)).toBeTruthy();
             if (outcome === 'unknown error' || outcome === 'dispatched stop')
                 expect(await provider.beginDelegationDispatch(admitted.jobId, 'child-worker')).toBeTruthy();
-            if (outcome === 'dispatched stop' || outcome === 'confirmed stop') expect(await provider.abortJob(admitted.jobId, params.userId)).toBe(true);
+            if (outcome === 'dispatched stop' || outcome === 'confirmed stop') await stopLeasedChild(admitted.jobId);
             else if (outcome === 'complete') expect(await provider.saveTerminalSnapshot(admitted.jobId,
                 { status: 'complete', content: 'Saved result', reasoning: '', completedAt: Date.now() }, 'child-worker')).toBe(true);
             else {
@@ -760,7 +769,7 @@ describe('SQLite durable request usage', () => {
             expect(await reconcileBackgroundJobHistory(provider, (await provider.getJob(admitted.jobId, params.userId))!)).toBe('ready');
             await provider.claimJob(admitted.jobId, 'child-worker', Date.now(), Date.now() + 60_000);
             await provider.beginDelegationDispatch(admitted.jobId, 'child-worker');
-            if (status === 'aborted') await provider.abortJob(admitted.jobId, params.userId);
+            if (status === 'aborted') await stopLeasedChild(admitted.jobId);
             else {
                 const error = serializeError(Object.assign(new Error('Unknown outcome'), { code: 'ERR_MODEL_OUTCOME_UNKNOWN', retryable: false }));
                 await provider.saveTerminalSnapshot(admitted.jobId, { status, error, content: '', reasoning: '', completedAt: Date.now() }, 'child-worker');
@@ -795,8 +804,8 @@ describe('SQLite durable request usage', () => {
         expect(await provider.beginDelegationDispatch(jobId, 'second')).toBeNull();
         expect(await provider.abortJob(jobId, params.userId)).toBe(true);
         expect(await provider.beginDelegationDispatch(jobId, 'second')).toBeNull();
-        expect(await provider.getJob(jobId, params.userId)).toMatchObject({ status: 'aborted',
-            execution: { delegationDispatch: marker } });
+        expect(await provider.getJob(jobId, params.userId)).toMatchObject({ status: 'streaming',
+            execution: { cancellationRequestedAt: expect.any(Number), delegationDispatch: marker } });
     });
 
     it('does not replace captured parent instructions during checkpoints or parking', async () => {
@@ -840,7 +849,7 @@ describe('SQLite durable request usage', () => {
         expect(await provider.beginDelegationDispatch(jobId, 'worker')).toEqual({ version: 1, sequence: 2, state: 'started' });
         await provider.abortJob(jobId, params.userId);
         expect(await provider.commitDelegationDispatch(jobId, 'worker', 2, { ...checkpoint, delegationDispatchSequence: 2 }, [])).toBe(false);
-        expect(await provider.getJob(jobId, params.userId)).toMatchObject({ status: 'aborted', execution: { delegationDispatch: { sequence: 2 } } });
+        expect(await provider.getJob(jobId, params.userId)).toMatchObject({ status: 'streaming', execution: { cancellationRequestedAt: expect.any(Number), delegationDispatch: { sequence: 2 } } });
     });
 
     it('keeps an uncertain model outcome distinct when idle cleanup times out a job', async () => {
@@ -1933,7 +1942,7 @@ describe('SQLite durable request usage', () => {
         await provider.claimJob(admitted.jobId, 'child-worker', now, now + 60_000);
         expect(await provider.beginDelegationDispatch(admitted.jobId, 'child-worker')).toMatchObject({ state: 'started' });
         if (terminalStatus === 'aborted') {
-            expect(await provider.abortJob(admitted.jobId, params.userId)).toBe(true);
+            await stopLeasedChild(admitted.jobId);
         } else {
             const error = serializeError(Object.assign(new Error('Unknown outcome'), { code: 'ERR_MODEL_OUTCOME_UNKNOWN', retryable: false }));
             expect(await provider.saveTerminalSnapshot(admitted.jobId, { status: 'error', content: '', reasoning: '', error, completedAt: now }, 'child-worker')).toBe(true);

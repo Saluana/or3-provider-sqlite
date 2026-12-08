@@ -331,6 +331,52 @@ function insertParameters(
     ];
 }
 
+// Never discard a committed prefix from a possibly dispatched or cancelled round.
+const resetToCheckpoint = `attempts > 0 AND json_type(execution_json, '$.delegationDispatch') IS NULL
+    AND json_type(execution_json, '$.cancellationRequestedAt') IS NULL
+    AND COALESCE(json_extract(execution_json, '$.modelDispatch'),
+        CASE WHEN json_type(execution_json, '$.history') IS NULL OR json_type(execution_json, '$.delegationRecoveryPolicy') IS NOT NULL
+             THEN 'ready' ELSE 'started' END) = 'ready'`;
+
+// Decide intent versus terminal cancellation in the same statement as the write.
+const leasedChat = `lease_owner IS NOT NULL AND lease_expires_at > (SELECT at FROM stop)
+    AND json_extract(execution_json, '$.version') = 1 AND COALESCE(kind, 'chat') = 'chat'
+    AND delegation_wait_active = 0 AND json_type(execution_json, '$.delegationWait') IS NULL
+    AND json_type(execution_json, '$.clientToolCall') IS NULL`;
+const stopJob = `WITH stop(at) AS (VALUES (?)) UPDATE background_jobs SET
+    status = CASE WHEN ${leasedChat} THEN 'streaming' ELSE 'aborted' END,
+    completed_at = CASE WHEN ${leasedChat} THEN completed_at ELSE (SELECT at FROM stop) END,
+    last_activity_at = (SELECT at FROM stop),
+    lease_owner = CASE WHEN ${leasedChat} THEN lease_owner ELSE NULL END,
+    lease_expires_at = CASE WHEN ${leasedChat} THEN lease_expires_at ELSE NULL END,
+    execution_json = CASE WHEN ${leasedChat}
+        THEN json_insert(execution_json, '$.cancellationRequestedAt', (SELECT at FROM stop))
+        WHEN json_type(execution_json, '$.delegationWait') = 'object'
+        THEN json_set(execution_json, '$.delegationWait.nextCheckAt', (SELECT at FROM stop)) ELSE execution_json END,
+    history_phase = CASE WHEN ${leasedChat} THEN history_phase
+        WHEN generation_id IS NOT NULL AND COALESCE(history_phase, 'ready') = 'ready' THEN 'finalization_pending'
+        ELSE history_phase END
+    WHERE id = ? AND user_id = ? AND status = 'streaming'`;
+
+// A parked tool can become runnable after admission. Count occupied slots
+// again in the claim write so two servers cannot overbook a resumed job.
+const claimCapacity = `(json_type(execution_json, '$.cancellationRequestedAt') IS NOT NULL OR NOT EXISTS (
+    SELECT 1 FROM (
+        SELECT COUNT(*) AS total,
+            COUNT(CASE WHEN j.user_id = background_jobs.user_id THEN 1 END) AS per_user,
+            COUNT(CASE WHEN json_extract(j.execution_json, '$.workspaceId') =
+                json_extract(background_jobs.execution_json, '$.workspaceId') THEN 1 END) AS per_workspace
+        FROM background_jobs AS j WHERE j.status = 'streaming' AND j.id <> background_jobs.id
+            AND (j.kind = 'workflow' OR (j.lease_owner IS NOT NULL AND j.lease_expires_at > ?))
+            AND j.delegation_wait_active = 0 AND json_type(j.execution_json, '$.clientToolCall') IS NULL
+    ) WHERE total >= ? OR per_user >= ? OR per_workspace >= ?
+))`;
+
+function claimLimits(now: number) {
+    const config = getJobConfig();
+    return [now, config.maxConcurrentJobs, config.maxConcurrentJobsPerUser, config.maxConcurrentJobsPerWorkspace ?? config.maxConcurrentJobs];
+}
+
 const INSERT_JOB = `INSERT INTO background_jobs (
     id, user_id, thread_id, message_id, model, kind, status, content,
     reasoning, generation_id, history_phase, sync_provider_id,
@@ -356,6 +402,10 @@ const INSERT_JOB_IF_CAPACITY = `INSERT INTO background_jobs (
     AND (? = 0 OR (SELECT COUNT(*) FROM background_jobs WHERE status = 'streaming' AND user_id = ?
            AND (json_extract(execution_json, '$.clientToolCall') IS NOT NULL
              OR delegation_wait_active = 1 OR json_type(execution_json, '$.delegationWait') IS NOT NULL)) < ?)
+    AND (? = 1 OR (SELECT COUNT(*) FROM background_jobs WHERE status = 'streaming'
+           AND json_extract(execution_json, '$.workspaceId') = ?
+           AND json_extract(execution_json, '$.clientToolCall') IS NULL
+           AND delegation_wait_active = 0 AND json_type(execution_json, '$.delegationWait') IS NULL) < ?)
     AND NOT EXISTS (
         SELECT 1 FROM background_admission_cancels
         WHERE user_id = ? AND admission_id = ? AND expires_at > ?
@@ -401,118 +451,60 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
             throw new Error('Delegation waits must be parked through the fenced transition');
         }
         const parked = Boolean(execution && 'clientToolCall' in execution && execution.clientToolCall != null);
-        if (isD1Driver()) {
-            if (params.idempotencyKey) {
-                const existing = await one<{ id: string }>(
-                    'SELECT id FROM background_jobs WHERE idempotency_key = ?',
-                    params.idempotencyKey
-                );
-                if (existing) return existing.id;
-                if (
-                    await isAdmissionCancelled(
-                        params.userId,
-                        params.idempotencyKey,
-                        now
-                    )
-                ) {
-                    throw admissionCancelled(params.idempotencyKey);
-                }
-            }
-            const inserted = await all<{ id: string }>(
-                INSERT_JOB_IF_CAPACITY,
-                ...insertParameters(id, params, now),
-                Number(parked),
-                config.maxConcurrentJobs,
-                Number(parked),
-                params.userId,
-                config.maxConcurrentJobsPerUser,
-                Number(parked),
-                config.maxConcurrentJobs,
-                Number(parked),
-                params.userId,
-                config.maxConcurrentJobsPerUser,
-                params.userId,
-                params.idempotencyKey ?? '',
-                now
+        if (params.idempotencyKey) {
+            const existing = await one<{ id: string }>(
+                'SELECT id FROM background_jobs WHERE idempotency_key = ?',
+                params.idempotencyKey
             );
-            if (inserted[0]) return inserted[0].id;
-            if (params.idempotencyKey) {
-                const existing = await one<{ id: string }>(
-                    'SELECT id FROM background_jobs WHERE idempotency_key = ?',
-                    params.idempotencyKey
-                );
-                if (existing) return existing.id;
-                if (
-                    await isAdmissionCancelled(
-                        params.userId,
-                        params.idempotencyKey,
-                        now
-                    )
-                ) {
-                    throw admissionCancelled(params.idempotencyKey);
-                }
+            if (existing) return existing.id;
+            if (
+                await isAdmissionCancelled(
+                    params.userId,
+                    params.idempotencyKey,
+                    now
+                )
+            ) {
+                throw admissionCancelled(params.idempotencyKey);
             }
-            throw new Error('Maximum concurrent background jobs reached');
         }
-
-        const raw = getRawDb();
-        return raw
-            .transaction(() => {
-                if (params.idempotencyKey) {
-                    const existing = raw
-                        .prepare(
-                            'SELECT id FROM background_jobs WHERE idempotency_key = ?'
-                        )
-                        .get(params.idempotencyKey) as
-                        | { id: string }
-                        | undefined;
-                    if (existing) return existing.id;
-                    const cancelled = raw
-                        .prepare(
-                            `SELECT 1 AS hit FROM background_admission_cancels
-                             WHERE user_id = ? AND admission_id = ?
-                               AND expires_at > ?`
-                        )
-                        .get(
-                            params.userId,
-                            params.idempotencyKey,
-                            now
-                        ) as { hit: number } | undefined;
-                    if (cancelled) {
-                        throw admissionCancelled(params.idempotencyKey);
-                    }
-                }
-                const active = raw
-                    .prepare(
-                        `SELECT
-                    SUM(CASE WHEN json_extract(execution_json, '$.clientToolCall') IS NULL AND delegation_wait_active = 0 AND json_type(execution_json, '$.delegationWait') IS NULL THEN 1 ELSE 0 END) AS total,
-                    SUM(CASE WHEN user_id = ? AND json_extract(execution_json, '$.clientToolCall') IS NULL AND delegation_wait_active = 0 AND json_type(execution_json, '$.delegationWait') IS NULL THEN 1 ELSE 0 END) AS user_total,
-                    SUM(CASE WHEN json_extract(execution_json, '$.clientToolCall') IS NOT NULL OR delegation_wait_active = 1 OR json_type(execution_json, '$.delegationWait') IS NOT NULL THEN 1 ELSE 0 END) AS waiting_total,
-                    SUM(CASE WHEN user_id = ? AND (json_extract(execution_json, '$.clientToolCall') IS NOT NULL OR delegation_wait_active = 1 OR json_type(execution_json, '$.delegationWait') IS NOT NULL) THEN 1 ELSE 0 END) AS waiting_user_total
-                 FROM background_jobs WHERE status = 'streaming'`
-                    )
-                    .get(params.userId, params.userId) as {
-                    total: number | null;
-                    user_total: number | null;
-                    waiting_total: number | null;
-                    waiting_user_total: number | null;
-                };
-                const capacityExceeded = parked
-                    ? (active.waiting_total ?? 0) >= config.maxConcurrentJobs ||
-                      (active.waiting_user_total ?? 0) >= config.maxConcurrentJobsPerUser
-                    : (active.total ?? 0) >= config.maxConcurrentJobs ||
-                      (active.user_total ?? 0) >= config.maxConcurrentJobsPerUser;
-                if (capacityExceeded) {
-                    throw new Error(
-                        'Maximum concurrent background jobs reached'
-                    );
-                }
-                raw.prepare(INSERT_JOB).run(
-                    ...insertParameters(id, params, now)
-                );
-                return id;
-            })
-            .immediate();
+        const inserted = await all<{ id: string }>(
+            INSERT_JOB_IF_CAPACITY,
+            ...insertParameters(id, params, now),
+            Number(parked),
+            config.maxConcurrentJobs,
+            Number(parked),
+            params.userId,
+            config.maxConcurrentJobsPerUser,
+            Number(parked),
+            config.maxConcurrentJobs,
+            Number(parked),
+            params.userId,
+            config.maxConcurrentJobsPerUser,
+            Number(parked),
+            execution?.workspaceId ?? null,
+            config.maxConcurrentJobsPerWorkspace ?? config.maxConcurrentJobs,
+            params.userId,
+            params.idempotencyKey ?? '',
+            now
+        );
+        if (inserted[0]) return inserted[0].id;
+        if (params.idempotencyKey) {
+            const existing = await one<{ id: string }>(
+                'SELECT id FROM background_jobs WHERE idempotency_key = ?',
+                params.idempotencyKey
+            );
+            if (existing) return existing.id;
+            if (
+                await isAdmissionCancelled(
+                    params.userId,
+                    params.idempotencyKey,
+                    now
+                )
+            ) {
+                throw admissionCancelled(params.idempotencyKey);
+            }
+        }
+        throw Object.assign(new Error('Maximum concurrent background jobs reached'), { name: 'BackgroundCapacityError' });
     }
 
     async getJob(jobId: string, userId: string): Promise<BackgroundJob | null> {
@@ -546,17 +538,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
              VALUES (?, ?, ?)
              ON CONFLICT(user_id, admission_id)
              DO UPDATE SET expires_at = excluded.expires_at`;
-        const abortJob = `UPDATE background_jobs SET status = 'aborted',
-                completed_at = ?, last_activity_at = ?, error = ?,
-                lease_owner = NULL, lease_expires_at = NULL,
-                execution_json = CASE WHEN json_type(execution_json, '$.delegationWait') = 'object'
-                    THEN json_set(execution_json, '$.delegationWait.nextCheckAt', ?) ELSE execution_json END,
-                history_phase = CASE
-                    WHEN generation_id IS NOT NULL
-                      AND COALESCE(history_phase, 'ready') = 'ready'
-                    THEN 'finalization_pending'
-                    ELSE history_phase END
-             WHERE id = ? AND status = 'streaming'`;
+
 
         if (!isD1Driver()) {
             const raw = getRawDb();
@@ -578,14 +560,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                     }
                     if (job.status === 'streaming') {
                         const changes = raw
-                            .prepare(abortJob)
-                            .run(
-                                now,
-                                now,
-                                'Cancelled by user',
-                                now,
-                                job.id
-                            ).changes;
+                            .prepare(stopJob).run(now, job.id, userId).changes;
                         return {
                             aborted: changes > 0,
                             jobId: job.id,
@@ -614,14 +589,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
             return { aborted: false, pending: true };
         }
         if (job.status === 'streaming') {
-            const changes = await run(
-                abortJob,
-                now,
-                now,
-                'Cancelled by user',
-                now,
-                job.id
-            );
+            const changes = await run(stopJob, now, job.id, userId);
             return {
                 aborted: changes > 0,
                 jobId: job.id,
@@ -721,26 +689,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
     }
 
     async abortJob(jobId: string, userId: string): Promise<boolean> {
-        const now = Date.now();
-        return (
-            (await run(
-                `UPDATE background_jobs SET status = 'aborted', completed_at = ?,
-                last_activity_at = ?, lease_owner = NULL, lease_expires_at = NULL,
-                execution_json = CASE WHEN json_type(execution_json, '$.delegationWait') = 'object'
-                    THEN json_set(execution_json, '$.delegationWait.nextCheckAt', ?) ELSE execution_json END,
-                history_phase = CASE
-                    WHEN generation_id IS NOT NULL
-                      AND COALESCE(history_phase, 'ready') = 'ready'
-                    THEN 'finalization_pending'
-                    ELSE history_phase END
-             WHERE id = ? AND user_id = ? AND status = 'streaming'`,
-                now,
-                now,
-                now,
-                jobId,
-                userId
-            )) > 0
-        );
+        return (await run(stopJob, Date.now(), jobId, userId)) > 0;
     }
 
     getAbortController(): undefined {
@@ -748,11 +697,9 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
     }
 
     async checkJobAborted(jobId: string): Promise<boolean> {
-        const row = await one<{ status: BackgroundJob['status'] }>(
-            'SELECT status FROM background_jobs WHERE id = ?',
-            jobId
-        );
-        return row?.status === 'aborted';
+        const row = await one<{ stopped: number }>(`SELECT status = 'aborted' OR
+            json_type(execution_json, '$.cancellationRequestedAt') IS NOT NULL AS stopped FROM background_jobs WHERE id = ?`, jobId);
+        return row?.stopped === 1;
     }
 
     async claimJob(
@@ -769,30 +716,30 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                 lease_owner = ?,
                 lease_expires_at = ?,
                 last_activity_at = ?,
-                content = CASE WHEN attempts > 0 AND json_type(execution_json, '$.delegationDispatch') IS NULL
+                content = CASE WHEN ${resetToCheckpoint}
                     THEN COALESCE(json_extract(execution_json, '$.contentBase'), '')
                     ELSE content END,
-                reasoning = CASE WHEN attempts > 0 AND json_type(execution_json, '$.delegationDispatch') IS NULL
+                reasoning = CASE WHEN ${resetToCheckpoint}
                     THEN COALESCE(json_extract(execution_json, '$.reasoningBase'), '')
                     ELSE reasoning END,
-                usage_json = CASE WHEN attempts > 0 AND json_type(execution_json, '$.delegationDispatch') IS NULL
+                usage_json = CASE WHEN ${resetToCheckpoint}
                     THEN CASE WHEN json_type(execution_json, '$.normalizedToolState.requestUsage') = 'object'
                         THEN json_extract(execution_json, '$.normalizedToolState.requestUsage')
                         ELSE NULL END
                     ELSE usage_json END,
-                chunks_received = CASE WHEN attempts > 0 AND json_type(execution_json, '$.delegationDispatch') IS NULL THEN 0 ELSE chunks_received END,
+                chunks_received = CASE WHEN ${resetToCheckpoint} THEN 0 ELSE chunks_received END,
                 attempts = attempts + 1
              WHERE id = ? AND status = 'streaming' AND execution_json IS NOT NULL
                AND json_extract(execution_json, '$.clientToolCall') IS NULL
                AND delegation_wait_active = 0 AND json_type(execution_json, '$.delegationWait') IS NULL
                AND COALESCE(history_phase, 'ready') = 'ready'
-               AND (lease_owner IS NULL OR lease_expires_at <= ?)
+               AND (lease_owner IS NULL OR lease_expires_at <= ?) AND ${claimCapacity}
              RETURNING *`,
             leaseOwner,
             leaseExpiresAt,
             now,
             jobId,
-            now
+            now, ...claimLimits(now)
         );
         return row ? toJob(row) : null;
     }
@@ -807,18 +754,18 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                 lease_owner = ?,
                 lease_expires_at = ?,
                 last_activity_at = ?,
-                content = CASE WHEN attempts > 0 AND json_type(execution_json, '$.delegationDispatch') IS NULL
+                content = CASE WHEN ${resetToCheckpoint}
                     THEN COALESCE(json_extract(execution_json, '$.contentBase'), '')
                     ELSE content END,
-                reasoning = CASE WHEN attempts > 0 AND json_type(execution_json, '$.delegationDispatch') IS NULL
+                reasoning = CASE WHEN ${resetToCheckpoint}
                     THEN COALESCE(json_extract(execution_json, '$.reasoningBase'), '')
                     ELSE reasoning END,
-                usage_json = CASE WHEN attempts > 0 AND json_type(execution_json, '$.delegationDispatch') IS NULL
+                usage_json = CASE WHEN ${resetToCheckpoint}
                     THEN CASE WHEN json_type(execution_json, '$.normalizedToolState.requestUsage') = 'object'
                         THEN json_extract(execution_json, '$.normalizedToolState.requestUsage')
                         ELSE NULL END
                     ELSE usage_json END,
-                chunks_received = CASE WHEN attempts > 0 AND json_type(execution_json, '$.delegationDispatch') IS NULL THEN 0 ELSE chunks_received END,
+                chunks_received = CASE WHEN ${resetToCheckpoint} THEN 0 ELSE chunks_received END,
                 attempts = attempts + 1
              WHERE id = (
                 SELECT id FROM background_jobs
@@ -826,13 +773,13 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                   AND json_extract(execution_json, '$.clientToolCall') IS NULL
                   AND delegation_wait_active = 0 AND json_type(execution_json, '$.delegationWait') IS NULL
                   AND COALESCE(history_phase, 'ready') = 'ready'
-                  AND (lease_owner IS NULL OR lease_expires_at <= ?)
+                  AND (lease_owner IS NULL OR lease_expires_at <= ?) AND ${claimCapacity}
                 ORDER BY started_at ASC LIMIT 1
              ) RETURNING *`,
             leaseOwner,
             leaseExpiresAt,
             now,
-            now
+            now, ...claimLimits(now)
         );
         return row ? toJob(row) : null;
     }
@@ -1149,12 +1096,14 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                 .get(parent.user_id, admissionKey, now);
             if (cancelled) return { status: 'cancelled' };
             const active = raw.prepare(`SELECT COUNT(*) AS total,
-                SUM(CASE WHEN user_id = ? THEN 1 ELSE 0 END) AS user_total
+                SUM(CASE WHEN user_id = ? THEN 1 ELSE 0 END) AS user_total,
+                SUM(CASE WHEN json_extract(execution_json, '$.workspaceId') = ? THEN 1 ELSE 0 END) AS workspace_total
                 FROM background_jobs WHERE status = 'streaming'
                   AND json_extract(execution_json, '$.clientToolCall') IS NULL
                   AND delegation_wait_active = 0 AND json_type(execution_json, '$.delegationWait') IS NULL`)
-                .get(parent.user_id) as { total: number; user_total: number | null };
-            if (active.total >= config.maxConcurrentJobs || (active.user_total ?? 0) >= config.maxConcurrentJobsPerUser)
+                .get(parent.user_id, execution.workspaceId) as { total: number; user_total: number | null; workspace_total: number | null };
+            if (active.total >= config.maxConcurrentJobs || (active.user_total ?? 0) >= config.maxConcurrentJobsPerUser ||
+                (active.workspace_total ?? 0) >= (config.maxConcurrentJobsPerWorkspace ?? config.maxConcurrentJobs))
                 return { status: 'capacity' };
 
             const admissionAt = Date.now();
@@ -1433,12 +1382,14 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                 return 'not-owned';
             const checkpoint = buildDelegationResume(job, input);
             const active = raw.prepare(`SELECT COUNT(*) AS total,
-                SUM(CASE WHEN user_id = ? THEN 1 ELSE 0 END) AS user_total
+                SUM(CASE WHEN user_id = ? THEN 1 ELSE 0 END) AS user_total,
+                SUM(CASE WHEN json_extract(execution_json, '$.workspaceId') = ? THEN 1 ELSE 0 END) AS workspace_total
                 FROM background_jobs WHERE status = 'streaming'
                   AND json_extract(execution_json, '$.clientToolCall') IS NULL
                   AND delegation_wait_active = 0 AND json_type(execution_json, '$.delegationWait') IS NULL`)
-                .get(parent.user_id) as { total: number; user_total: number | null };
-            if (active.total >= config.maxConcurrentJobs || (active.user_total ?? 0) >= config.maxConcurrentJobsPerUser)
+                .get(parent.user_id, execution.workspaceId) as { total: number; user_total: number | null; workspace_total: number | null };
+            if (active.total >= config.maxConcurrentJobs || (active.user_total ?? 0) >= config.maxConcurrentJobsPerUser ||
+                (active.workspace_total ?? 0) >= (config.maxConcurrentJobsPerWorkspace ?? config.maxConcurrentJobs))
                 return 'capacity';
             const resumedAt = Date.now();
             if (parent.lease_expires_at <= resumedAt || (wait.data.deadlineAt <= resumedAt && wait.data.expiredAt === undefined)) return 'not-owned';
@@ -1483,7 +1434,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
         return (
             (await run(
                 `UPDATE background_jobs SET execution_json = ?, last_activity_at = ?
-             WHERE id = ? AND status = 'streaming' AND lease_owner = ?
+             WHERE id = ? AND status = 'streaming' AND lease_owner = ? AND json_type(execution_json, '$.cancellationRequestedAt') IS NULL
                AND delegation_wait_active = 0 AND json_type(execution_json, '$.delegationWait') IS NULL
                AND json_extract(execution_json, '$.delegationDefaults') IS json_extract(?, '$.delegationDefaults')
                AND lease_expires_at > ?`,
@@ -1578,6 +1529,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
             snapshot.completedAt,
         ];
         let where = "id = ? AND status = 'streaming'";
+        if (snapshot.status !== 'aborted') where += " AND json_type(execution_json, '$.cancellationRequestedAt') IS NULL";
         values.push(jobId);
         if (leaseOwner) {
             where += ' AND lease_owner = ? AND lease_expires_at > ?';
