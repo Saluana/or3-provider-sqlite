@@ -33,6 +33,30 @@ describe.each(['native', 'd1'])('%s matched sync contract', driver => {
         raw = d1 ? { prepare: (query: string) => ({ run: (...parameters: unknown[]) => d1!.database.prepare(query).bind(...parameters).run(), get: async (...parameters: unknown[]) => (await d1!.database.prepare(query).bind(...parameters).all()).results?.[0] }) } as unknown as ReturnType<typeof getRawDb> : getRawDb();
         adapter = new SqliteSyncGatewayAdapter();
     });
+    it('previews only visible document text for a current member', async () => {
+        const workspaceId = scope.workspaceId;
+        const session = { context: { __or3_session_context_test: { user: { id: 'reader' }, workspace: { id: workspaceId } } } } as unknown as H3Event;
+        const request = { workspaceId, principalId: 'reader', documentId: 'note', signal: new AbortController().signal };
+        const read = () => adapter.readDocumentPreview(session, request);
+        await raw.prepare('INSERT INTO workspaces (id,name,owner_user_id) VALUES (?, ?, ?)').run(workspaceId, 'Docs', 'owner');
+        await raw.prepare('INSERT INTO workspace_members (id,workspace_id,user_id,role) VALUES (?, ?, ?, ?)').run('member', workspaceId, 'reader', 'viewer');
+        const content = JSON.stringify({ type: 'doc', content: [{ type: 'paragraph', content: [
+            { type: 'image', attrs: { src: 'private-file' } }, { type: 'text', text: 'Visible ' + 'x'.repeat(1000) },
+        ] }] });
+        const post = { id: 'note', post_type: 'doc', content, title: 'Note' };
+        await raw.prepare("INSERT INTO s_posts (workspace_id,id,data_json,clock,hlc,op_id,deleted,updated_at) VALUES (?, ?, ?, 1, 'h', 'op', 0, 1)")
+            .run(workspaceId, 'note', JSON.stringify(post));
+        expect(await read()).toEqual({ workspaceId, documentId: 'note', title: 'Note', excerpt: 'Visible ' + 'x'.repeat(892) });
+        for (const change of [{ post_type: 'prompt' }, { meta: { 'or3.workspace-item': { version: 1, trashed_at: 1 } } }]) {
+            await raw.prepare('UPDATE s_posts SET data_json = ?').run(JSON.stringify({ ...post, ...change }));
+            expect(await read()).toBeNull();
+        }
+        await raw.prepare('UPDATE s_posts SET data_json = ?, deleted = 1').run(JSON.stringify(post));
+        expect(await read()).toBeNull();
+        await raw.prepare('UPDATE s_posts SET deleted = 0').run();
+        await raw.prepare('DELETE FROM workspace_members').run();
+        expect(await read()).toBeNull();
+    });
     it('rejects invalid final payloads without allocating state and persists one normalized row/log value', async () => {
         const invalid = op('bad', { name: 42 });
         expect((await adapter.push(event, { historyIncarnation: await readHistoryIncarnation(), scope, ops: [invalid] })).results[0]).toMatchObject({ success: false, errorCode: 'VALIDATION_ERROR' });

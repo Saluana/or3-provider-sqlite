@@ -1,3 +1,4 @@
+import { isVisibleWorkspaceItem } from '~~/shared/posts/workspace-item';
 import { readHistoryIncarnation, validateExpectedHistory, validHistoryIncarnation, historyChanged, historyAssertion, historyBatch } from './history-incarnation';
 import { maintainEvidence, repairAssertion, repairResolution, type RepairGuard } from './evidence-maintenance';
 import { SqliteExternalStorageGenerationUploadCoordinator } from '../storage/sqlite-generation-upload-coordinator';
@@ -2705,6 +2706,45 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         await assertWorkspaceScopeAuthorized(event,workspaceId);
         return maintainEvidence(event,workspaceId,action,input,(event,op,guard) => this.push(event,
             {scope:{workspaceId},ops:[op],historyIncarnation:guard.historyIncarnation,workspaceItemCapability:WORKSPACE_ITEM_CAPABILITY},guard),validReadPayload);
+    }
+
+    async readDocumentPreview(event: H3Event, input: {
+        workspaceId: string; principalId: string; documentId: string; signal: AbortSignal;
+    }) {
+        const { workspaceId, principalId, documentId, signal } = input;
+        signal.throwIfAborted();
+        await assertWorkspaceScopeAuthorized(event, workspaceId);
+        if (resolveSessionUserId(event) !== principalId) return null;
+        const [row] = await syncRows<{ payload: string | null }>(`
+            SELECT ${boundedSyncPayload('p.data_json')} AS payload FROM s_posts p
+            JOIN workspaces w ON w.id = p.workspace_id AND w.deleted = 0
+            JOIN workspace_members m ON m.workspace_id = w.id AND m.user_id = ?
+            WHERE p.workspace_id = ? AND p.id = ? AND p.deleted = 0
+        `, principalId, workspaceId, documentId);
+        signal.throwIfAborted();
+        if (!row?.payload) return null;
+        try {
+            const post = JSON.parse(row.payload);
+            if (post?.id !== documentId || (post.post_type ?? post.postType) !== 'doc' ||
+                !isVisibleWorkspaceItem(post) || typeof post.content !== 'string') return null;
+            const doc = JSON.parse(post.content);
+            if (doc?.type !== 'doc' || !Array.isArray(doc.content)) return null;
+            // Preview ordinary prose only. Embedded nodes and their attributes can contain private file references.
+            let excerpt = '';
+            for (const block of doc.content) {
+                if (!['paragraph', 'heading'].includes(block?.type) || !Array.isArray(block.content)) continue;
+                let line = '';
+                for (const node of block.content) {
+                    if (node?.type === 'text' && typeof node.text === 'string') line += node.text.slice(0, 900 - line.length);
+                    if (line.length >= 900) break;
+                }
+                if (line.trim()) excerpt = (excerpt ? excerpt + '\n' + line : line).slice(0, 900);
+                if (excerpt.length >= 900) break;
+            }
+            return excerpt.trim() ? { workspaceId, documentId, title: typeof post.title === 'string' ? post.title.slice(0, 200) : '', excerpt } : null;
+        } catch {
+            return null;
+        }
     }
 
     async snapshot(event: H3Event, input: SnapshotRequest): Promise<SnapshotResponse> {
