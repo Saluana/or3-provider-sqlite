@@ -243,15 +243,17 @@ if (process.env.OR3_DELEGATION_RACE_WORKER) {
         const body = { model: 'fixture/model', messages: [{ role: 'user', content: 'Parent task' }],
             _context: { version: 1, user_max_context_tokens: 50_000, requested_completion_tokens: null },
             ...(withTools ? { tools: [delegate], _toolRuntime: { delegate_chat: 'client' } } : {}) };
+        const secret = 'fixture-encryption-key-not-used-outside-this-test';
         const execution = { version: 1 as const, workspaceId: actor.workspaceId, referer: 'https://example.test',
-            apiKeyCiphertext: 'fixture-ciphertext', body, history, delegationRecoveryPolicy: 'v1' as const,
+            apiKeyCiphertext: encryptBackgroundCredential('fixture-key', secret), body, history, delegationRecoveryPolicy: 'v1' as const,
             delegationDefaults: { version: 1 as const, instructions: [] } };
         const id = await provider.createJob({ userId: actor.userId, threadId: history.threadId, messageId: history.messageId,
             model: body.model, kind: 'chat', generationId: history.generationId, syncProviderId: 'sqlite', historyPhase: 'ready', execution });
         const now = Date.now();
-        expect(await provider.claimJob(id, 'old-worker', now, now + 60_000)).toBeTruthy();
+        const claimed = await provider.claimJob(id, 'old-worker', now, now + 60_000);
+        expect(claimed).toBeTruthy();
         const begin = provider.beginDelegationDispatch.bind(provider);
-        vi.spyOn(provider, 'beginDelegationDispatch').mockImplementation(async (...args) => {
+        const dispatch = vi.spyOn(provider, 'beginDelegationDispatch').mockImplementation(async (...args) => {
             const marker = await begin(...args);
             if (interruption === 'stop') await provider.abortJob(id, actor.userId);
             else if (interruption === 'lease loss') getRawDb().prepare('UPDATE background_jobs SET lease_owner = ? WHERE id = ?').run('new-worker', id);
@@ -261,9 +263,8 @@ if (process.env.OR3_DELEGATION_RACE_WORKER) {
         });
         const fetchModel = vi.fn(async () => sse({ choices: [{ delta: { content: 'unexpected' }, finish_reason: 'stop' }] }));
         vi.stubGlobal('fetch', fetchModel);
-        await executeBackgroundJob(id, { body, apiKey: 'fixture-key', userId: actor.userId, workspaceId: actor.workspaceId,
-            threadId: history.threadId, messageId: history.messageId, referer: execution.referer,
-            execution, leaseOwner: 'old-worker' }, provider).catch(() => {});
+        await runClaimedBackgroundJob(claimed!, { provider, encryptionKey: secret, execute: executeBackgroundJob });
+        expect(dispatch).toHaveBeenCalledOnce();
         expect(fetchModel).not.toHaveBeenCalled();
         const stored = (await provider.getJob(id, actor.userId))!;
         expect(stored.content).not.toContain('unexpected');

@@ -611,6 +611,23 @@ describe('SqliteSyncGatewayAdapter', () => {
             expect((await readCanonical()).data).not.toHaveProperty('usage');
         });
 
+        it('lets a current viewer recover only their own settled admission receipt', async () => {
+            const history = admission();
+            const raw = getRawDb();
+            raw.prepare('INSERT INTO workspaces (id, name, owner_user_id) VALUES (?, ?, ?)')
+                .run(WORKSPACE_ID, 'Usage conversation', actor.userId);
+            await adapter.admitChatGeneration(actor, history);
+            await adapter.finalizeChatGeneration(actor, { admission: history, snapshot: snapshot() });
+            raw.prepare("UPDATE workspace_members SET role = 'viewer' WHERE id = 'usage-membership'").run();
+            const other = { ...actor, userId: 'other-viewer' };
+            raw.prepare('INSERT INTO workspace_members (id, workspace_id, user_id, role) VALUES (?, ?, ?, ?)')
+                .run('other-membership', WORKSPACE_ID, other.userId, 'viewer');
+            await expect(adapter.hasSettledChatGeneration(actor, history)).resolves.toBe(true);
+            await expect(adapter.hasSettledChatGeneration(other, history)).resolves.toBe(false);
+            raw.prepare("DELETE FROM workspace_members WHERE id = 'usage-membership'").run();
+            await expect(adapter.hasSettledChatGeneration(actor, history)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+        });
+
         it.each(['newer_generation', 'edited', 'deleted'] as const)('does not overwrite %s canonical history with late usage', async (reason) => {
             const history = admission();
             await adapter.admitChatGeneration(actor, history);
