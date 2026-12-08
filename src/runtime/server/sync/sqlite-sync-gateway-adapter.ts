@@ -1010,6 +1010,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
     private versionWatchers = new Map<string, {
         listeners: Map<(position: {historyIncarnation:string;version:number}) => void, (error: unknown) => void>;
         position?: {historyIncarnation:string;version:number}; timer?: ReturnType<typeof setTimeout>; running: boolean;
+        nudge?: ReturnType<typeof setTimeout>; nudgeStarted?: number; kick?: () => void;
     }>();
 
     async watchVersion(event: H3Event, scope: { workspaceId: string }, onVersion: (position: {historyIncarnation:string;version:number}) => void,
@@ -1026,6 +1027,9 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         const poll = async () => {
             if (current.running || this.versionWatchers.get(scope.workspaceId) !== current) return;
             current.running = true;
+            if (current.nudge) clearTimeout(current.nudge);
+            current.nudge = undefined;
+            current.nudgeStarted = undefined;
             try {
                 const [row] = await syncRows<{historyIncarnation:string;version:number}>(`SELECT incarnation AS historyIncarnation,
                     coalesce((SELECT value FROM server_version_counter WHERE workspace_id=?),0) AS version FROM sync_history WHERE id=1`,scope.workspaceId);
@@ -1050,11 +1054,30 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                 current.timer.unref?.();
             }
         };
+        current.kick ??= () => {
+            if (this.versionWatchers.get(scope.workspaceId) !== current) return;
+            const now = performance.now();
+            current.nudgeStarted ??= now;
+            if (current.nudge) clearTimeout(current.nudge);
+            // Wait for 80ms of quiet, but never indefinitely under steady writes.
+            const delay = Math.max(0, Math.min(80, 450 - (now - current.nudgeStarted)));
+            current.nudge = setTimeout(() => {
+                current.nudge = undefined;
+                current.nudgeStarted = undefined;
+                if (this.versionWatchers.get(scope.workspaceId) !== current) return;
+                if (current.running) { current.kick?.(); return; }
+                if (current.timer) clearTimeout(current.timer);
+                current.timer = undefined;
+                void poll();
+            }, delay);
+            current.nudge.unref?.();
+        };
         if (!current.running && !current.timer) void poll();
         return () => {
             current.listeners.delete(onVersion);
             if (current.listeners.size) return;
             if (current.timer) clearTimeout(current.timer);
+            if (current.nudge) clearTimeout(current.nudge);
             if (this.versionWatchers.get(scope.workspaceId) === current) this.versionWatchers.delete(scope.workspaceId);
         };
     }
@@ -2072,6 +2095,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
 
         const uniqueResults: PushResult['results'] = [];
         let finalServerVersion = 0;
+        let advancedVersion = false;
         const hookEmissions: HookEmission[] = [];
 
         const runTx = raw.transaction(() => {
@@ -2187,6 +2211,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                 ).run(workspaceId, uniqueNewOpIds.size);
             }
 
+            advancedVersion = uniqueNewOpIds.size > 0;
             finalServerVersion = baseVersion + uniqueNewOpIds.size;
 
             // Prepared statements for hot-path inserts/upserts
@@ -2475,6 +2500,9 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
 
         // Run with IMMEDIATE to prevent concurrent version allocation races
         runTx.immediate();
+        // Research candidate: optional wake only. Never publish from inside the
+        // transaction; the existing watcher re-reads version and incarnation.
+        if (advancedVersion && process.env.OR3_SQLITE_WAKE_RESEARCH === '1') this.versionWatchers.get(workspaceId)?.kick?.();
 
         for (const result of uniqueResults) {
             for (const index of indicesByOpId.get(result.opId) ?? []) {
