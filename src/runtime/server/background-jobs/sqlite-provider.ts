@@ -372,9 +372,13 @@ const claimCapacity = `(json_type(execution_json, '$.cancellationRequestedAt') I
     ) WHERE total >= ? OR per_user >= ? OR per_workspace >= ?
 ))`;
 
+function workspaceLimit(config: { maxConcurrentJobs: number; maxConcurrentJobsPerWorkspace?: number }) {
+    return config.maxConcurrentJobsPerWorkspace ?? config.maxConcurrentJobs;
+}
+
 function claimLimits(now: number) {
     const config = getJobConfig();
-    return [now, config.maxConcurrentJobs, config.maxConcurrentJobsPerUser, config.maxConcurrentJobsPerWorkspace ?? config.maxConcurrentJobs];
+    return [now, config.maxConcurrentJobs, config.maxConcurrentJobsPerUser, workspaceLimit(config)];
 }
 
 const INSERT_JOB = `INSERT INTO background_jobs (
@@ -482,7 +486,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
             config.maxConcurrentJobsPerUser,
             Number(parked),
             execution?.workspaceId ?? null,
-            config.maxConcurrentJobsPerWorkspace ?? config.maxConcurrentJobs,
+            workspaceLimit(config),
             params.userId,
             params.idempotencyKey ?? '',
             now
@@ -1103,7 +1107,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                   AND delegation_wait_active = 0 AND json_type(execution_json, '$.delegationWait') IS NULL`)
                 .get(parent.user_id, execution.workspaceId) as { total: number; user_total: number | null; workspace_total: number | null };
             if (active.total >= config.maxConcurrentJobs || (active.user_total ?? 0) >= config.maxConcurrentJobsPerUser ||
-                (active.workspace_total ?? 0) >= (config.maxConcurrentJobsPerWorkspace ?? config.maxConcurrentJobs))
+                (active.workspace_total ?? 0) >= workspaceLimit(config))
                 return { status: 'capacity' };
 
             const admissionAt = Date.now();
@@ -1389,7 +1393,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                   AND delegation_wait_active = 0 AND json_type(execution_json, '$.delegationWait') IS NULL`)
                 .get(parent.user_id, execution.workspaceId) as { total: number; user_total: number | null; workspace_total: number | null };
             if (active.total >= config.maxConcurrentJobs || (active.user_total ?? 0) >= config.maxConcurrentJobsPerUser ||
-                (active.workspace_total ?? 0) >= (config.maxConcurrentJobsPerWorkspace ?? config.maxConcurrentJobs))
+                (active.workspace_total ?? 0) >= workspaceLimit(config))
                 return 'capacity';
             const resumedAt = Date.now();
             if (parent.lease_expires_at <= resumedAt || (wait.data.deadlineAt <= resumedAt && wait.data.expiredAt === undefined)) return 'not-owned';
