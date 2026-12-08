@@ -749,14 +749,14 @@ describe('SqliteSyncGatewayAdapter', () => {
             x=>notices.push(x.version), x=>errors.push(x));
         try {
             await vi.waitFor(()=>expect(notices).toEqual([0]),{timeout:600});
-            const start=performance.now();
+            const start=Date.now();
             const h=await readHistoryIncarnation();
             const first=makeOp({tableName:'posts',pk:'wake-post-a'});
             const second=makeOp({tableName:'posts',pk:'wake-post-b'});
             await adapter.push(stubEvent,{...makeBatch([first]),historyIncarnation:h});
             await adapter.push(stubEvent,{...makeBatch([second]),historyIncarnation:h});
             await vi.waitFor(()=>expect(notices).toEqual([0,2]),{timeout:600,interval:15});
-            const elapsed=performance.now()-start;
+            const elapsed=Date.now()-start;
             expect(elapsed).toBeLessThan(600);
             await adapter.push(stubEvent,{...makeBatch([second]),historyIncarnation:h});
             await new Promise(resolve=>setTimeout(resolve,120));
@@ -797,22 +797,55 @@ describe('SqliteSyncGatewayAdapter', () => {
         }finally{raw.exec('DROP TRIGGER IF EXISTS reject_wake');stopA();stopB();}
     },3000);
 
-    it('delivers a version during sustained writes instead of waiting for quiet forever', async () => {
+    // Every delivered change costs each open device one pull and one cursor
+    // update, both rate limited per user, so a wake may only arrive earlier
+    // than the two-second poll, never more often.
+    it('wakes early after a pause but never notifies more often than the poll', async () => {
         vi.stubEnv('OR3_SQLITE_WAKE_RESEARCH','1');
+        vi.useFakeTimers();
+        const notices:Array<{version:number;at:number}>=[];
+        const historyIncarnation=await readHistoryIncarnation();
+        let version=0;
+        const edit=()=>adapter.push(stubEvent,{...makeBatch([makeOp({tableName:'posts',pk:'paced-wake-'+(++version)})]),historyIncarnation});
+        const stop=await adapter.watchVersion(stubEvent,{workspaceId:WORKSPACE_ID},x=>notices.push({version:x.version,at:Date.now()}),()=>{});
+        try {
+            await vi.advanceTimersByTimeAsync(500);
+            expect(notices.map(x=>x.version)).toEqual([0]);
+            for (const [count,interval] of [[55,1100],[40,250],[100,40]] as const) {
+                notices.length=0;
+                const started=Date.now();
+                for(let i=0;i<count;i++){ await edit(); await vi.advanceTimersByTimeAsync(interval); }
+                // The first change after a pause is prompt even while writes continue.
+                expect(notices[0]!.at-started).toBeLessThanOrEqual(100);
+                for(let i=1;i<notices.length;i++) expect(notices[i]!.at-notices[i-1]!.at).toBeGreaterThanOrEqual(1999);
+                // Sustained writes are still delivered at the poll cadence, not starved.
+                expect(notices.length).toBeGreaterThanOrEqual(Math.floor(count*interval/2100));
+                await vi.advanceTimersByTimeAsync(2000);
+                expect(notices.at(-1)!.version).toBe(version);
+                await vi.advanceTimersByTimeAsync(3300);
+            }
+        } finally { stop(); vi.useRealTimers(); }
+    });
+
+    it('keeps delivering on time when the system clock steps back', async () => {
+        vi.stubEnv('OR3_SQLITE_WAKE_RESEARCH','1');
+        vi.useFakeTimers();
         const notices:number[]=[];
+        const historyIncarnation=await readHistoryIncarnation();
+        const edit=(pk:string)=>adapter.push(stubEvent,{...makeBatch([makeOp({tableName:'posts',pk})]),historyIncarnation});
         const stop=await adapter.watchVersion(stubEvent,{workspaceId:WORKSPACE_ID},x=>notices.push(x.version),()=>{});
         try {
-            await vi.waitFor(()=>expect(notices).toEqual([0]),{timeout:600});
-            const historyIncarnation=await readHistoryIncarnation();
-            for(let i=0;i<15;i++){
-                await adapter.push(stubEvent,{...makeBatch([makeOp({tableName:'posts',pk:'sustained-wake-'+i})]),historyIncarnation});
-                await new Promise(resolve=>setTimeout(resolve,40));
-            }
-            expect(notices.some(v=>v>0&&v<15)).toBe(true);
-            await vi.waitFor(()=>expect(notices.at(-1)).toBe(15),{timeout:650,interval:20});
-            expect(notices.length).toBeLessThanOrEqual(4);
-        }finally{stop();}
-    },3000);
+            await vi.advanceTimersByTimeAsync(0);
+            await edit('clock-a');
+            await vi.advanceTimersByTimeAsync(100);
+            expect(notices).toEqual([0,1]);
+            await vi.advanceTimersByTimeAsync(2500);
+            vi.setSystemTime(Date.now()-3_600_000);
+            await edit('clock-b');
+            await vi.advanceTimersByTimeAsync(2000);
+            expect(notices).toEqual([0,1,2]);
+        } finally { stop(); vi.useRealTimers(); }
+    });
 
     describe('push', () => {
         it('assigns monotonic server versions', async () => {

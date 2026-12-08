@@ -1005,12 +1005,19 @@ async function currentWinnerD1(
     return winner;
 }
 
+/** How often a watched workspace's version counter is read. */
+const VERSION_POLL_MS = 2000;
+/** Short wait after a commit so a burst of pushes is announced together. */
+const VERSION_WAKE_MS = 80;
+/** Monotonic, so a system clock step cannot postpone the poll. */
+const monotonicNow = () => globalThis.performance.now();
+
 export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
     id = 'sqlite';
     private versionWatchers = new Map<string, {
         listeners: Map<(position: {historyIncarnation:string;version:number}) => void, (error: unknown) => void>;
         position?: {historyIncarnation:string;version:number}; timer?: ReturnType<typeof setTimeout>; running: boolean;
-        nudge?: ReturnType<typeof setTimeout>; nudgeStarted?: number; kick?: () => void;
+        pollAt: number; changedAt: number; wake?: () => void;
     }>();
 
     async watchVersion(event: H3Event, scope: { workspaceId: string }, onVersion: (position: {historyIncarnation:string;version:number}) => void,
@@ -1018,18 +1025,21 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         await assertWorkspaceScopeAuthorized(event, scope.workspaceId);
         let watcher = this.versionWatchers.get(scope.workspaceId);
         if (!watcher) {
-            watcher = { listeners: new Map(), running: false };
+            watcher = { listeners: new Map(), running: false, pollAt: 0, changedAt: -VERSION_POLL_MS };
             this.versionWatchers.set(scope.workspaceId, watcher);
         }
         const current = watcher;
         current.listeners.set(onVersion, onError);
         if (current.position) onVersion(current.position);
+        const schedule = (delay: number) => {
+            if (current.timer) clearTimeout(current.timer);
+            current.pollAt = monotonicNow() + delay;
+            current.timer = setTimeout(() => { void poll(); }, delay);
+            current.timer.unref?.();
+        };
         const poll = async () => {
             if (current.running || this.versionWatchers.get(scope.workspaceId) !== current) return;
             current.running = true;
-            if (current.nudge) clearTimeout(current.nudge);
-            current.nudge = undefined;
-            current.nudgeStarted = undefined;
             try {
                 const [row] = await syncRows<{historyIncarnation:string;version:number}>(`SELECT incarnation AS historyIncarnation,
                     coalesce((SELECT value FROM server_version_counter WHERE workspace_id=?),0) AS version FROM sync_history WHERE id=1`,scope.workspaceId);
@@ -1043,6 +1053,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                     return;
                 }
                 if (current.position?.version !== row.version) {
+                    if (current.position) current.changedAt = monotonicNow();
                     current.position = row;
                     for (const notify of [...current.listeners.keys()]) notify(row);
                 }
@@ -1050,34 +1061,23 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                 for (const fail of [...current.listeners.values()]) fail(error);
             } finally { current.running = false; }
             if (this.versionWatchers.get(scope.workspaceId) === current && current.listeners.size) {
-                current.timer = setTimeout(() => { void poll(); }, 2000);
-                current.timer.unref?.();
+                schedule(VERSION_POLL_MS);
             }
         };
-        current.kick ??= () => {
-            if (this.versionWatchers.get(scope.workspaceId) !== current) return;
-            const now = performance.now();
-            current.nudgeStarted ??= now;
-            if (current.nudge) clearTimeout(current.nudge);
-            // Wait for 80ms of quiet, but never indefinitely under steady writes.
-            const delay = Math.max(0, Math.min(80, 450 - (now - current.nudgeStarted)));
-            current.nudge = setTimeout(() => {
-                current.nudge = undefined;
-                current.nudgeStarted = undefined;
-                if (this.versionWatchers.get(scope.workspaceId) !== current) return;
-                if (current.running) { current.kick?.(); return; }
-                if (current.timer) clearTimeout(current.timer);
-                current.timer = undefined;
-                void poll();
-            }, delay);
-            current.nudge.unref?.();
+        // Bring the next poll forward after a commit. Each delivered change costs
+        // every open device a pull and a cursor update, so changes are never
+        // delivered closer together than the poll itself would deliver them.
+        current.wake ??= () => {
+            if (current.running) return; // The poll that follows is at most one interval away.
+            const now = monotonicNow();
+            const wakeAt = Math.max(now + VERSION_WAKE_MS, current.changedAt + VERSION_POLL_MS);
+            if (wakeAt < current.pollAt) schedule(wakeAt - now);
         };
         if (!current.running && !current.timer) void poll();
         return () => {
             current.listeners.delete(onVersion);
             if (current.listeners.size) return;
             if (current.timer) clearTimeout(current.timer);
-            if (current.nudge) clearTimeout(current.nudge);
             if (this.versionWatchers.get(scope.workspaceId) === current) this.versionWatchers.delete(scope.workspaceId);
         };
     }
@@ -2500,9 +2500,9 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
 
         // Run with IMMEDIATE to prevent concurrent version allocation races
         runTx.immediate();
-        // Research candidate: optional wake only. Never publish from inside the
-        // transaction; the existing watcher re-reads version and incarnation.
-        if (advancedVersion && process.env.OR3_SQLITE_WAKE_RESEARCH === '1') this.versionWatchers.get(workspaceId)?.kick?.();
+        // Opt-in, and only after the commit: the watcher re-reads the version and
+        // incarnation itself, so a missed wake just leaves the normal poll.
+        if (advancedVersion && process.env.OR3_SQLITE_WAKE_RESEARCH === '1') this.versionWatchers.get(workspaceId)?.wake?.();
 
         for (const result of uniqueResults) {
             for (const index of indicesByOpId.get(result.opId) ?? []) {
