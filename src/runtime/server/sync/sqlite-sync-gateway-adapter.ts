@@ -161,6 +161,13 @@ function boundedPayloadRowCount(sizes: PayloadSizeRow[], limit: number): number 
     return count;
 }
 
+/** Sum only the writes to this immutable capture; never scan the workspace for UI metadata. */
+function addSnapshotRecords(total: number | undefined, changes: number | undefined): number | undefined {
+    if (total === undefined || changes === undefined || !Number.isSafeInteger(changes) || changes < 0) return undefined;
+    const next = total + changes;
+    return Number.isSafeInteger(next) ? next : undefined;
+}
+
 function snapshotPageSelection(headerId: string, after?: SnapshotPageToken['after']): { clause: string; parameters: string[] } {
     const clause = `FROM sync_snapshot_items WHERE snapshot_id = ?${after ? `
         AND (table_name COLLATE BINARY, pk COLLATE BINARY, kind COLLATE BINARY) > (?, ?, ?)` : ''}
@@ -170,6 +177,9 @@ function snapshotPageSelection(headerId: string, after?: SnapshotPageToken['afte
         : [headerId];
     return { clause, parameters };
 }
+
+// The provider can pair with older host contracts that omit progress metadata.
+type SnapshotPageWithTotal = SnapshotResponse & { totalRecords?: number };
 
 type SnapshotItemRow = {
     table_name: string;
@@ -220,7 +230,8 @@ function snapshotEvidence(header: SnapshotHeaderRow, row: SnapshotItemRow, histo
         metadata: "json_object('snapshot_id',snapshot_id,'table_name',table_name,'pk',pk,'kind',kind,'clock',clock,'hlc',hlc,'op_id',op_id,'server_deleted_at',server_deleted_at)" };
 }
 async function buildSnapshotPage(header: SnapshotHeaderRow, rows: SnapshotItemRow[], pageSize: number,
-    availableRows: number, historyIncarnation: string, after?: SnapshotPageToken['after'], userId?: string): Promise<SnapshotResponse> {
+    availableRows: number, historyIncarnation: string, after?: SnapshotPageToken['after'], userId?: string,
+    totalRecords?: number): Promise<SnapshotPageWithTotal> {
     if (!Number.isSafeInteger(header.high_watermark) || header.high_watermark < 0) throw new Error('Untrustworthy snapshot watermark');
     const items: SnapshotItem[] = [];
     const unavailable: NonNullable<SnapshotResponse['unavailable']> = [];
@@ -273,9 +284,20 @@ async function buildSnapshotPage(header: SnapshotHeaderRow, rows: SnapshotItemRo
     }
     const [retained] = await syncRows<{expires_at:number}>('SELECT expires_at FROM sync_snapshots WHERE id = ?',header.id);
     if (!retained || retained.expires_at <= nowEpoch()) throw createError({statusCode:410,statusMessage:'Snapshot expired or unavailable'});
-    return SnapshotResponseSchema.parse({ historyIncarnation, workspaceId: header.workspace_id, snapshotId: header.id,
-        highWatermark: header.high_watermark, items, ...(unavailable.length ? { unavailable } : {}),
-        nextPageToken: availableRows > scanned ? token : null });
+    const nextPageToken = availableRows > scanned ? token : null;
+    const envelope = { historyIncarnation, workspaceId: header.workspace_id, snapshotId: header.id,
+        highWatermark: header.high_watermark, nextPageToken };
+    const parsed = SnapshotResponseSchema.parse({ ...envelope, items, ...(unavailable.length ? { unavailable } : {}) });
+    const represented = items.length + unavailable.length;
+    // Live notifications use the same owner predicate at insert and read;
+    // deleted notifications are owner-filtered at insert. Every represented
+    // row, tombstone, or unavailable marker therefore contributes one entry.
+    // If anything disagrees on this page, or the metadata will not fit, omit it.
+    if (totalRecords === undefined || represented !== scanned ||
+        (nextPageToken ? totalRecords <= represented : totalRecords !== represented) ||
+        jsonBytes({ ...envelope, items: [], unavailable: [], totalRecords }) + itemBytes > MAX_SYNC_PAGE_BYTES) return parsed;
+    // Older host schemas strip this additive metadata at the outer gateway.
+    return { ...parsed, totalRecords };
 }
 
 type HookEmission = {
@@ -2707,12 +2729,12 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
             {scope:{workspaceId},ops:[op],historyIncarnation:guard.historyIncarnation,workspaceItemCapability:WORKSPACE_ITEM_CAPABILITY},guard),validReadPayload);
     }
 
-    async snapshot(event: H3Event, input: SnapshotRequest): Promise<SnapshotResponse> {
+    async snapshot(event: H3Event, input: SnapshotRequest): Promise<SnapshotPageWithTotal> {
         return this.captureSnapshot(event, input, false);
     }
 
     /** Archives retain full Trash metadata; normal sync still emits tombstones. */
-    async backupSnapshot(event: H3Event, input: SnapshotRequest): Promise<SnapshotResponse> {
+    async backupSnapshot(event: H3Event, input: SnapshotRequest): Promise<SnapshotPageWithTotal> {
         // Server exports discover their first history; every later page stays
         // bound to that capture rather than adopting the current database.
         const historyIncarnation = input.historyIncarnation === undefined
@@ -2725,7 +2747,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         event: H3Event,
         input: SnapshotRequest,
         retainedFiles: boolean
-    ): Promise<SnapshotResponse> {
+    ): Promise<SnapshotPageWithTotal> {
         const workspaceId = input.scope.workspaceId;
         await assertWorkspaceScopeAuthorized(event, workspaceId);
         const historyIncarnation = await this.checkHistory(event,input,
@@ -2741,6 +2763,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
 
         let header: SnapshotHeaderRow;
         let after: SnapshotPageToken['after'] | undefined;
+        let totalRecords: number | undefined;
 
         if (input.pageToken) {
             if (input.pageToken.length > MAX_SYNC_SNAPSHOT_TOKEN_LENGTH) {
@@ -2830,6 +2853,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                     const evidence = unknownNotificationEvidence(workspaceId);
                     raw.prepare(evidence.sql).run(...evidence.parameters ?? []);
                 }
+                totalRecords = retainedFiles ? undefined : 0;
                 for (const tableName of tables) {
                     const materializedTable = SYNCED_TABLE_MAP[tableName];
                     if (!materializedTable) {
@@ -2841,7 +2865,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                         'data_json',
                         snapshotUserId
                     );
-                    raw.prepare(`
+                    totalRecords = addSnapshotRecords(totalRecords, raw.prepare(`
                         INSERT INTO sync_snapshot_items (
                             snapshot_id, table_name, pk, kind, payload_json,
                             clock, hlc, op_id, server_deleted_at
@@ -2857,7 +2881,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                             NULL
                         FROM "${materializedTable}"
                         WHERE workspace_id = ? AND deleted = 0${liveOwner.sql}
-                    `).run(snapshotId, tableName, workspaceId, ...liveOwner.params);
+                    `).run(snapshotId, tableName, workspaceId, ...liveOwner.params).changes);
 
                     // A deleted materialized row is the canonical winner. Use its
                     // revision and the server-authored tombstone timestamp.
@@ -2866,7 +2890,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                         'materialized.data_json',
                         snapshotUserId
                     );
-                    raw.prepare(`
+                    totalRecords = addSnapshotRecords(totalRecords, raw.prepare(`
                         INSERT INTO sync_snapshot_items (
                             snapshot_id, table_name, pk, kind, payload_json,
                             clock, hlc, op_id, server_deleted_at, source_payload_json
@@ -2899,12 +2923,12 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                             ${retainedFiles && tableName === 'file_meta' ? 'materialized.data_json' : 'NULL'}
                         FROM "${materializedTable}" AS materialized
                         WHERE materialized.workspace_id = ? AND materialized.deleted <> 0${deletedOwner.sql}
-                    `).run(snapshotId, tableName, tableName, workspaceId, ...deletedOwner.params);
+                    `).run(snapshotId, tableName, tableName, workspaceId, ...deletedOwner.params).changes);
 
                     const orphanFilter = tableName === 'notifications'
                         ? ' AND 1 = 0'
                         : '';
-                    raw.prepare(`
+                    totalRecords = addSnapshotRecords(totalRecords, raw.prepare(`
                         INSERT INTO sync_snapshot_items (
                             snapshot_id, table_name, pk, kind, payload_json,
                             clock, hlc, op_id, server_deleted_at
@@ -2927,7 +2951,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                               WHERE materialized.workspace_id = tombstone.workspace_id
                                 AND materialized.id = tombstone.pk
                           )${orphanFilter}
-                    `).run(snapshotId, tableName, workspaceId, tableName);
+                    `).run(snapshotId, tableName, workspaceId, tableName).changes);
                 }
 
                 return {
@@ -2955,7 +2979,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
             CASE WHEN table_name = 'notifications' AND kind = 'row' THEN ${notificationOwnerSql('payload_json')} END AS notification_owner,
             ${boundedSyncMetadata('clock',SNAPSHOT_METADATA_BYTES)} AS clock, ${boundedSyncMetadata('hlc',SNAPSHOT_METADATA_BYTES)} AS hlc, ${boundedSyncMetadata('op_id',SNAPSHOT_METADATA_BYTES)} AS op_id, ${boundedSyncMetadata('server_deleted_at',SNAPSHOT_METADATA_BYTES)} AS server_deleted_at ${selection.clause}`)
             .all(...selection.parameters, selected) as SnapshotItemRow[] : [];
-        return buildSnapshotPage(header, rows, pageSize, sizes.length, historyIncarnation, after, snapshotUserId);
+        return buildSnapshotPage(header, rows, pageSize, sizes.length, historyIncarnation, after, snapshotUserId, totalRecords);
     }
 
     async updateCursor(
@@ -3184,10 +3208,11 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         snapshotUserId: string | undefined,
         retainedFiles: boolean,
         historyIncarnation: string
-    ): Promise<SnapshotResponse> {
+    ): Promise<SnapshotPageWithTotal> {
         const now = nowEpoch();
         let header: SnapshotHeaderRow;
         let after: SnapshotPageToken['after'] | undefined;
+        let totalRecords: number | undefined;
 
         if (input.pageToken) {
             if (input.pageToken.length > MAX_SYNC_SNAPSHOT_TOKEN_LENGTH) {
@@ -3259,6 +3284,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                 },
             ];
             if (tables.includes('notifications')) statements.push(unknownNotificationEvidence(workspaceId));
+            const materializationStart = statements.length;
             for (const tableName of tables) {
                 const materializedTable = SYNCED_TABLE_MAP[tableName];
                 if (!materializedTable) {
@@ -3362,7 +3388,13 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                     }
                 );
             }
-            await d1Batch(statements);
+            const results = await d1Batch(statements);
+            if (!retainedFiles && results.length === statements.length) {
+                totalRecords = 0;
+                for (const result of results.slice(materializationStart)) {
+                    totalRecords = addSnapshotRecords(totalRecords, result.meta?.changes);
+                }
+            }
             const [created] = await d1All<SnapshotHeaderRow>(
                 `SELECT id, workspace_id, high_watermark, tables_json, expires_at
                  FROM sync_snapshots WHERE id = ?`,
@@ -3395,7 +3427,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         if (!retained || retained.expires_at <= nowEpoch()) {
             throw createError({ statusCode: 410, statusMessage: 'Snapshot expired or unavailable' });
         }
-        return buildSnapshotPage(header, rows, pageSize, sizes.length, historyIncarnation, after, snapshotUserId);
+        return buildSnapshotPage(header, rows, pageSize, sizes.length, historyIncarnation, after, snapshotUserId, totalRecords);
     }
 
     private async updateCursorInD1(
