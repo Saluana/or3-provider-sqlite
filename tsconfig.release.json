@@ -3,6 +3,7 @@
   "compilerOptions": {
     "noImplicitAny": false,
     "paths": {
+      "~~/shared/posts/workspace-item": ["./test/fixtures/sync-v1/shared/posts/workspace-item.ts"],
       "~~/shared/sync/prepare-sync-write": ["./test/fixtures/sync-v1/shared/sync/prepare-sync-write.ts"],
       "~~/shared/sync/schemas": ["./test/fixtures/sync-v1/shared/sync/schemas.ts"],
       "~~/shared/sync/types": ["./test/fixtures/sync-v1/shared/sync/types.ts"],

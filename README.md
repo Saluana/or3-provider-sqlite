@@ -588,3 +588,7 @@ On OR3 Chat hosts that support Files and Projects folders, this provider syncs f
 ## Workspace signup templates
 
 The provider stores private template publication and setup records for OR3 workspace signup templates.
+
+## Linked document previews
+
+Compatible hosts can request a read-only preview during first sync. SQLite checks current membership, workspace and document visibility in the point read. It returns up to 900 characters of paragraph and heading text. Trashed documents, oversized rows, and documents without supported text use the normal sync flow.
