@@ -78,6 +78,12 @@ ordinary two-second read.
 
 Background chat admissions emit the existing thread and user-message create hooks after commit when those rows are newly created. Replayed admissions do not emit them again; hook delivery failures do not fail admission.
 
+## Sync gateway webhooks
+
+Ordinary gateway pushes emit create, update or soft-delete hooks once per newly applied operation ID. Repeated IDs, retries of committed operations and losing writes do not emit again. Chat generation admission emits creates only. This describes gateway hook dispatch, not the delivery retry policy.
+
+The provider bundles its mapping so an existing host does not need a new runtime import. Edit `server/utils/webhooks/sync-hook.ts` in OR3 Chat and run `bun run provider-host-contracts` there to refresh the provider copies. Check parity with `bun run provider-host-contracts:check`.
+
 ## Atomic webhook registration quotas
 
 The webhook store advertises `registrationLimit: 'atomic-v1'`. `createWebhook(input, limit)` checks the user/workspace quota (or instance-wide admin quota) in the same immediate transaction as insertion. Independent connections share the limit; exhaustion throws `WEBHOOK_LIMIT_EXCEEDED`. The optional argument leaves non-quota internal calls unchanged. OR3 Chat requires this capability for registration; ship this provider change before integrating the coordinated host change.

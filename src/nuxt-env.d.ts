@@ -11,6 +11,7 @@ import type { RuntimeConfigLike } from './shims/imports';
 declare global {
     /** Define a Nitro server plugin. */
     const defineNitroPlugin: (handler: (nitro: unknown) => void | Promise<void>) => void;
+    const useNitroApp: typeof import('nitropack/runtime')['useNitroApp'];
     /** Define a Nitro event handler. */
     const defineEventHandler: typeof import('h3')['defineEventHandler'];
     /** Nuxt runtime config composable (auto-imported). */

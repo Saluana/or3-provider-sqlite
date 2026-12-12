@@ -865,6 +865,32 @@ describe('SqliteSyncGatewayAdapter', () => {
     });
 
     describe('push', () => {
+        it.each(['native', 'd1'])('emits one hook per new winning operation on %s', async driver => {
+            if (driver === 'd1') await useD1TestDatabase();
+            const historyIncarnation = await readHistoryIncarnation();
+            const push = (...ops: PendingOp[]) => adapter.push(stubEvent, { ...makeBatch(ops), historyIncarnation });
+            const change = (clock: number, operation: PendingOp['operation'] = 'put') => makeOp({
+                tableName: 'threads', pk: 'thread-hook', operation,
+                payload: { id: 'thread-hook', title: 'Title ' + clock },
+                stamp: { clock, hlc: clock + '000-a', deviceId: DEVICE_A, opId: randomUUID() },
+            });
+            webhookMock.mockClear();
+            const edit = change(3);
+            expect((await push(change(1))).results[0]).toMatchObject({ success: true, applied: true });
+            expect((await push(edit, edit)).results).toHaveLength(2);
+            // A replay can still be the current winner, without creating another hook.
+            expect((await push(edit)).results[0]).toMatchObject({ replayed: true, applied: true });
+            expect((await push(change(2))).results[0]).toMatchObject({ success: true, applied: false });
+            expect((await push(change(4, 'delete'))).results[0]).toMatchObject({ success: true, applied: true });
+            expect(webhookMock.mock.calls.map(call => call[0])).toEqual([
+                'db.threads.create:action:after',
+                'db.threads.update:action:after',
+                'db.threads.delete:action:soft:after',
+            ]);
+            expect(webhookMock).toHaveBeenLastCalledWith('db.threads.delete:action:soft:after',
+                expect.objectContaining({ id: 'thread-hook', workspace_id: WORKSPACE_ID, deleted: true }));
+        });
+
         it('assigns monotonic server versions', async () => {
             const op1 = makeOp({ tableName: 'threads', pk: 't-1' });
             const op2 = makeOp({ tableName: 'threads', pk: 't-2' });

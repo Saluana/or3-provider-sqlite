@@ -125,6 +125,8 @@ export type InviteValidationResult<T = any, U = any, V = any, W = any, X = any> 
 export const InviteValidationResult: any = undefined;
 export type isLosslessSyncIdentifier<T = any, U = any, V = any, W = any, X = any> = any;
 export const isLosslessSyncIdentifier: any = undefined;
+export type isVisibleWorkspaceItem<T = any, U = any, V = any, W = any, X = any> = any;
+export const isVisibleWorkspaceItem: any = undefined;
 export type JobUpdate<T = any, U = any, V = any, W = any, X = any> = any;
 export const JobUpdate: any = undefined;
 export type matchesToolResultStorage<T = any, U = any, V = any, W = any, X = any> = any;

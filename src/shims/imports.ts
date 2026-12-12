@@ -28,7 +28,7 @@ export interface RuntimeConfigLike {
             provider?: string;
             [key: string]: unknown;
         };
-        limits?: {
+        limits: {
             enabled?: boolean;
             maxConversations?: number;
             [key: string]: unknown;

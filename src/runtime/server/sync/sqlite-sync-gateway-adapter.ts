@@ -62,6 +62,7 @@ import { getSqliteDb, getRawDb, isD1Driver } from '../db/kysely';
 import { d1All, d1Batch, d1Run, type D1SqlStatement } from '../db/d1';
 import { SYNCED_TABLE_MAP, ALLOWED_SYNC_TABLES } from '../db/schema';
 import { emitWebhookSystemHook } from '~~/server/utils/webhooks/runtime';
+import { resolveHookEmission, type HookEmission } from './sync-hook';
 import { incomingRevisionWins } from '~~/shared/sync/revision';
 import { sanitizePayloadForSync } from '~~/shared/sync/sanitize';
 import { boundedSyncPayload, boundedSyncMetadata, syncMetadataBytes, SYNC_METADATA_BYTES, notificationOwnerSql, syncRows, retainSqlEvidence, unknownNotificationEvidence, type EvidenceSource, evidenceInsert, evidenceLookup } from './unavailable-records';
@@ -300,11 +301,6 @@ async function buildSnapshotPage(header: SnapshotHeaderRow, rows: SnapshotItemRo
     // Older host schemas strip this additive metadata at the outer gateway.
     return { ...parsed, totalRecords };
 }
-
-type HookEmission = {
-    hookName: string;
-    payload: Record<string, unknown>;
-};
 
 type CanonicalStorageCursor = {
     version: 1;
@@ -700,152 +696,6 @@ function resolveSessionUserId(event: H3Event): string | undefined {
     }
 
     return undefined;
-}
-
-function toWebhookEntityPayload(input: {
-    op: PendingOp;
-    workspaceId: string;
-    now: number;
-    userId?: string;
-    deleted?: boolean;
-}): Record<string, unknown> {
-    const base =
-        input.op.payload && typeof input.op.payload === 'object'
-            ? { ...(input.op.payload as Record<string, unknown>) }
-            : {};
-
-    if (typeof base.id !== 'string' || base.id.length === 0) {
-        base.id = input.op.pk;
-    }
-    if (
-        typeof base.workspace_id !== 'string' ||
-        base.workspace_id.length === 0
-    ) {
-        base.workspace_id = input.workspaceId;
-    }
-    if (
-        input.userId &&
-        (typeof base.user_id !== 'string' || base.user_id.length === 0)
-    ) {
-        base.user_id = input.userId;
-    }
-    if (input.deleted) {
-        base.deleted = true;
-    }
-    if (typeof base.updated_at !== 'number') {
-        base.updated_at = input.now;
-    }
-
-    return base;
-}
-
-function resolveHookEmission(input: {
-    op: PendingOp;
-    workspaceId: string;
-    now: number;
-    userId?: string;
-    wasExisting: boolean;
-    applied: boolean;
-}): HookEmission | null {
-    if (!input.applied) {
-        return null;
-    }
-
-    const { op } = input;
-    if (op.tableName === 'threads') {
-        if (op.operation === 'delete') {
-            return {
-                hookName: 'db.threads.delete:action:soft:after',
-                payload: toWebhookEntityPayload({
-                    op,
-                    workspaceId: input.workspaceId,
-                    now: input.now,
-                    userId: input.userId,
-                    deleted: true,
-                }),
-            };
-        }
-
-        return {
-            hookName: input.wasExisting
-                ? 'db.threads.update:action:after'
-                : 'db.threads.create:action:after',
-            payload: toWebhookEntityPayload({
-                op,
-                workspaceId: input.workspaceId,
-                now: input.now,
-                userId: input.userId,
-            }),
-        };
-    }
-
-    if (op.tableName === 'messages') {
-        if (op.operation === 'delete') {
-            return {
-                hookName: 'db.messages.delete:action:soft:after',
-                payload: toWebhookEntityPayload({
-                    op,
-                    workspaceId: input.workspaceId,
-                    now: input.now,
-                    userId: input.userId,
-                    deleted: true,
-                }),
-            };
-        }
-
-        return {
-            hookName: input.wasExisting
-                ? 'db.messages.update:action:after'
-                : 'db.messages.create:action:after',
-            payload: toWebhookEntityPayload({
-                op,
-                workspaceId: input.workspaceId,
-                now: input.now,
-                userId: input.userId,
-            }),
-        };
-    }
-
-    if (op.tableName === 'documents' || op.tableName === 'posts') {
-        if (op.operation === 'delete') {
-            return {
-                hookName: 'db.documents.delete:action:soft:after',
-                payload: toWebhookEntityPayload({
-                    op,
-                    workspaceId: input.workspaceId,
-                    now: input.now,
-                    userId: input.userId,
-                    deleted: true,
-                }),
-            };
-        }
-
-        return {
-            hookName: input.wasExisting
-                ? 'db.documents.update:action:after'
-                : 'db.documents.create:action:after',
-            payload: toWebhookEntityPayload({
-                op,
-                workspaceId: input.workspaceId,
-                now: input.now,
-                userId: input.userId,
-            }),
-        };
-    }
-
-    if (op.tableName === 'notifications' && op.operation === 'put') {
-        return {
-            hookName: 'notify:action:push',
-            payload: toWebhookEntityPayload({
-                op,
-                workspaceId: input.workspaceId,
-                now: input.now,
-                userId: input.userId,
-            }),
-        };
-    }
-
-    return null;
 }
 
 function incomingWinsRevision(
@@ -1417,7 +1267,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                     backgroundHistoryDeviceId(admission.generationId), opId, now, now
                 );
                 if ((entry.table === 'threads' || entry.record.id !== admission.messageId) && !existing && materialized.changes > 0) {
-                    const op = { tableName: entry.table, operation: 'put', pk: entry.record.id, payload } as PendingOp;
+                    const op = { tableName: entry.table, operation: 'put', pk: entry.record.id, payload } as const;
                     const emission = resolveHookEmission({ op, workspaceId: admission.workspaceId, now, userId: actor.userId, wasExisting: false, applied: true });
                     if (emission) hookEmissions.push(emission);
                 }
