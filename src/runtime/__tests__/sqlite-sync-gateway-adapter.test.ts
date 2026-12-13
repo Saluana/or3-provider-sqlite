@@ -415,7 +415,7 @@ describe('SqliteSyncGatewayAdapter', () => {
 
         it.each(['clock', 'version'] as const)('rejects terminal %s exhaustion without changing durable state', async exhausted => {
             const history = admission();
-            history.assistantMessage.clock = exhausted === 'clock' ? Number.MAX_SAFE_INTEGER - 1 : 1;
+            history.assistantMessage.clock = exhausted === 'clock' ? Number.MAX_SAFE_INTEGER - 2 : 1;
             await adapter.admitChatGeneration(actor, history);
             if (exhausted === 'clock') {
                 history.assistantMessage.clock = Number.MAX_SAFE_INTEGER;
