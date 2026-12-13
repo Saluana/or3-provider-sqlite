@@ -237,6 +237,219 @@ describe('SQLite durable request usage', () => {
         return adapter;
     }
 
+    function createOrdinaryAdmission(workspaceId = execution.workspaceId) {
+        return provider.createJob({ ...params, historyPhase: 'admission_pending', syncProviderId: 'sqlite',
+            execution: { ...execution, workspaceId, delegationRecoveryPolicy: undefined,
+                history: { ...parentHistory, workspaceId } } });
+    }
+
+    it('completes admission against the stored status when another worker cancels', async () => {
+        const cancelled = await createOrdinaryAdmission();
+        const streaming = await createOrdinaryAdmission();
+        const worker = new SqliteBackgroundJobProvider();
+        expect(await worker.completeAdmissionHistoryPhase(cancelled, 'other-user')).toBeNull();
+        expect(await worker.completeAdmissionHistoryPhase(cancelled, '*')).toBeNull();
+        expect(await worker.abortJob(cancelled, params.userId)).toBe(true);
+        await provider.deferHistoryRetry(cancelled, params.userId);
+        expect(await provider.completeAdmissionHistoryPhase(cancelled, params.userId)).toMatchObject({
+            status: 'aborted', historyPhase: 'finalization_pending',
+        });
+        expect(await provider.completeAdmissionHistoryPhase(streaming, params.userId)).toMatchObject({
+            status: 'streaming', historyPhase: 'ready',
+        });
+        expect((await provider.getPendingHistoryJobs(10)).map(job => job.id)).toEqual([cancelled]);
+        await provider.setHistoryPhase(cancelled, 'committed');
+        expect((await worker.completeAdmissionHistoryPhase(cancelled, params.userId))?.historyPhase).toBe('committed');
+    });
+
+    it('retains and repairs stranded terminal ready history across terminal statuses and cleans explicit null history', async () => {
+        const adapter = await prepareCanonicalWorkspace();
+        const actor = { userId: params.userId, workspaceId: execution.workspaceId };
+        const legacy = await provider.createJob(params);
+        const explicitNullHistory = await provider.createJob({
+            ...params,
+            execution: { ...execution, delegationRecoveryPolicy: undefined, history: null as never },
+        });
+        await provider.abortJob(legacy, params.userId);
+        await provider.setHistoryPhase(legacy, 'ready');
+        // Explicit JSON null history stays ready on abort (never stranded in finalization_pending).
+        await provider.abortJob(explicitNullHistory, params.userId);
+        expect((await provider.getJob(explicitNullHistory, params.userId))?.historyPhase).toBe('ready');
+
+        const cases = [
+            { status: 'aborted' as const, omitGenerationId: false },
+            { status: 'complete' as const, omitGenerationId: false },
+            { status: 'error' as const, omitGenerationId: true },
+        ];
+        const ids: string[] = [];
+        for (const [index, entry] of cases.entries()) {
+            const generationId = `${params.generationId}-stranded-${index}`;
+            const messageId = `${params.messageId}-stranded-${index}`;
+            const history: ChatGenerationAdmissionEnvelope = {
+                ...parentHistory,
+                admissionId: `stranded-admission-${index}`,
+                generationId,
+                messageId,
+                userMessage: validSyncPayload('messages', `stranded-user-${index}`, {
+                    id: `stranded-user-${index}`, clock: 1, role: 'user', thread_id: params.threadId,
+                }),
+                assistantMessage: validSyncPayload('messages', messageId, {
+                    id: messageId, clock: 1, role: 'assistant', thread_id: params.threadId,
+                    pending: true, data: { generation_id: generationId },
+                }),
+            };
+            await adapter.admitChatGeneration(actor, history);
+            const id = await provider.createJob({
+                ...params,
+                messageId,
+                generationId: entry.omitGenerationId ? undefined : generationId,
+                historyPhase: 'admission_pending',
+                syncProviderId: 'sqlite',
+                execution: { ...execution, delegationRecoveryPolicy: undefined, history },
+            });
+            if (entry.status === 'aborted') {
+                await provider.abortJob(id, params.userId);
+            } else {
+                await provider.saveTerminalSnapshot(id, {
+                    status: entry.status,
+                    content: entry.status === 'complete' ? 'recovered answer' : '',
+                    reasoning: '',
+                    error: entry.status === 'error' ? 'provider failure' : undefined,
+                    completedAt: Date.now(),
+                });
+            }
+            await provider.setHistoryPhase(id, 'ready');
+            ids.push(id);
+        }
+
+        const firstId = ids[0]!;
+        await provider.deferHistoryRetry(firstId, params.userId);
+        vi.mocked(Date.now).mockReturnValue(Date.now() + 365 * 86_400_000);
+        await provider.cleanupExpired();
+        expect(await provider.getJob(legacy, params.userId)).toBeNull();
+        expect(await provider.getJob(explicitNullHistory, params.userId)).toBeNull();
+        expect(await provider.getShutdownBlockerCount()).toBe(ids.length);
+
+        // Pass scanned jobs directly to reconciliation without manual phase promotion.
+        const scanned = await provider.getPendingHistoryJobs(10);
+        expect(scanned.map(job => job.id)).toEqual(expect.arrayContaining(ids));
+        for (const job of scanned) {
+            expect(job.historyPhase).toBe('finalization_pending');
+            expect(await reconcileBackgroundJobHistory(provider, job)).toBe('committed');
+        }
+        expect(await provider.getPendingHistoryJobs(10)).toEqual([]);
+        await provider.cleanupExpired();
+        for (const id of ids) {
+            expect(await provider.getJob(id, params.userId)).toBeNull();
+        }
+    });
+
+    it('prioritizes eligible work fairly without starving retries under sustained arrivals and preserves longer deadlines', async () => {
+        const start = Date.now();
+        const oldest = await createOrdinaryAdmission();
+        vi.mocked(Date.now).mockReturnValue(start + 1);
+        const newer = await createOrdinaryAdmission('other-workspace');
+        const next = async () => (await provider.getPendingHistoryJobs(1))[0]?.id;
+        await provider.deferHistoryRetry(oldest, 'other-user');
+        expect(await next()).toBe(oldest);
+        await provider.deferHistoryRetry(oldest, params.userId);
+        await reopen();
+        for (const elapsed of [5_000, 10_000, 14_999]) {
+            vi.mocked(Date.now).mockReturnValue(start + 1 + elapsed);
+            expect((await provider.getPendingHistoryJobs(2)).map(job => job.id)).toEqual([newer]);
+        }
+        // Newer arrived at start + 1 (before oldest's due time start + 15_001), so newer still leads.
+        vi.mocked(Date.now).mockReturnValue(start + 15_001);
+        expect((await provider.getPendingHistoryJobs(2)).map(job => job.id)).toEqual([newer, oldest]);
+        await provider.deferHistoryRetry(newer, params.userId);
+        expect(await next()).toBe(oldest);
+
+        // Sustained fresh arrivals AFTER oldest's due time cannot starve overdue oldest.
+        vi.mocked(Date.now).mockReturnValue(start + 20_000);
+        const lateArrival = await createOrdinaryAdmission('third-workspace');
+        expect((await provider.getPendingHistoryJobs(2)).map(job => job.id)).toEqual([oldest, lateArrival]);
+        await provider.setHistoryPhase(lateArrival, 'committed');
+
+        vi.mocked(Date.now).mockReturnValue(start + 20_001);
+        await provider.deferHistoryRetry(oldest, params.userId);
+        vi.mocked(Date.now).mockReturnValue(start + 35_001);
+        expect((await provider.getPendingHistoryJobs(2)).map(job => job.id)).toEqual([newer, oldest]);
+        await provider.deferHistoryRetry(oldest, params.userId);
+        expect(await provider.saveTerminalSnapshot(oldest, {
+            status: 'aborted', content: '', reasoning: '', completedAt: Date.now(),
+        })).toBe(true);
+        expect(await next()).toBe(oldest);
+
+        // Generic 15s retry deferral never shortens an existing 30s delegation deadline.
+        const delegated = await provider.createJob({
+            ...params,
+            historyPhase: 'admission_pending',
+            syncProviderId: 'sqlite',
+            execution: { ...execution, delegationRecoveryPolicy: 'v1', history: { ...parentHistory } },
+        });
+        const baseTime = start + 50_000;
+        vi.mocked(Date.now).mockReturnValue(baseTime);
+        expect(await provider.deferDelegationHistory({
+            jobId: delegated,
+            userId: params.userId,
+            generationId: params.generationId,
+            phase: 'admission_pending',
+        })).toBe(true);
+        await provider.deferHistoryRetry(delegated, params.userId);
+        vi.mocked(Date.now).mockReturnValue(baseTime + 20_000);
+        expect((await provider.getPendingHistoryJobs(10)).map(job => job.id)).not.toContain(delegated);
+        vi.mocked(Date.now).mockReturnValue(baseTime + 30_000);
+        // Generic retry deferral enforces 30s minimum for delegationRecoveryPolicy=v1 even without top-level generationId.
+        const delegatedNoGen = await provider.createJob({
+            ...params,
+            generationId: undefined,
+            historyPhase: 'admission_pending',
+            syncProviderId: 'sqlite',
+            execution: { ...execution, delegationRecoveryPolicy: 'v1', history: { ...parentHistory } },
+        });
+        vi.mocked(Date.now).mockReturnValue(baseTime);
+        await provider.deferHistoryRetry(delegatedNoGen, params.userId);
+        vi.mocked(Date.now).mockReturnValue(baseTime + 20_000);
+        expect((await provider.getPendingHistoryJobs(10)).map(job => job.id)).not.toContain(delegatedNoGen);
+        vi.mocked(Date.now).mockReturnValue(baseTime + 30_000);
+        expect((await provider.getPendingHistoryJobs(10)).map(job => job.id)).toContain(delegatedNoGen);
+    });
+
+    it('rejects canonical jobs without syncProviderId and blocks legacy unroutable rows without blocking shutdown', async () => {
+        await expect(provider.createJob({
+            ...params,
+            historyPhase: 'admission_pending',
+            execution: { ...execution, delegationRecoveryPolicy: undefined, history: { ...parentHistory } },
+        })).rejects.toThrow('syncProviderId');
+
+        const legacyId = await createOrdinaryAdmission();
+        await provider.abortJob(legacyId, params.userId);
+        getRawDb().prepare('UPDATE background_jobs SET sync_provider_id = NULL, history_phase = ? WHERE id = ?').run('ready', legacyId);
+        const tabOnlyId = await createOrdinaryAdmission();
+        await provider.abortJob(tabOnlyId, params.userId);
+        getRawDb().prepare('UPDATE background_jobs SET sync_provider_id = ?, history_phase = ? WHERE id = ?').run('\t\n', 'ready', tabOnlyId);
+        vi.mocked(Date.now).mockReturnValue(Date.now() + 1);
+        const healthyId = await createOrdinaryAdmission('other-workspace');
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+            expect((await provider.getPendingHistoryJobs(1)).map(job => job.id)).toEqual([healthyId]);
+            expect(warn).toHaveBeenCalledWith(expect.stringContaining(legacyId));
+            expect(warn).toHaveBeenCalledWith(expect.stringContaining(tabOnlyId));
+        } finally {
+            warn.mockRestore();
+        }
+        expect((await provider.getJob(legacyId, params.userId))?.historyPhase).toBe('blocked');
+        expect((await provider.getJob(tabOnlyId, params.userId))?.historyPhase).toBe('blocked');
+        await provider.abortJob(healthyId, params.userId);
+        await provider.setHistoryPhase(healthyId, 'committed');
+        expect(await provider.getShutdownBlockerCount()).toBe(0);
+        expect(await provider.getShutdownBlockerCount({ allowPersistedDelegation: true })).toBe(0);
+        vi.mocked(Date.now).mockReturnValue(Date.now() + 365 * 86_400_000);
+        await provider.cleanupExpired();
+        expect(await provider.getJob(legacyId, params.userId)).toMatchObject({ id: legacyId, historyPhase: 'blocked' });
+        expect(await provider.getJob(tabOnlyId, params.userId)).toMatchObject({ id: tabOnlyId, historyPhase: 'blocked' });
+    });
+
     it('creates a scoped child admission with canonical ordered history', async () => {
         const adapter = await prepareCanonicalWorkspace();
         const input = await prepareChildAdmission(7_200_000, true, true, parentHistory, true);
@@ -1551,6 +1764,10 @@ describe('SQLite durable request usage', () => {
             if (reason === 'denied') expect((await provider.getPendingHistoryJobs(1))[0]?.id).toBe(unrelated);
             else expect((await provider.getJob(unrelated, params.userId))?.historyPhase).toBe('ready');
             vi.mocked(Date.now).mockReturnValue(Date.now() + 30_001);
+            if (reason === 'denied') {
+                expect((await provider.getPendingHistoryJobs(1))[0]?.id).toBe(unrelated);
+                await provider.completeAdmissionHistoryPhase(unrelated, params.userId);
+            }
             expect((await provider.getPendingHistoryJobs(1))[0]?.id).toBe(admitted.jobId);
             expect(await provider.setHistoryPhase(admitted.jobId, 'ready', { from: ['admission_pending'] })).toBe(true);
             expect(await provider.setHistoryPhase(admitted.jobId, 'finalization_pending', { from: ['ready'] })).toBe(true);

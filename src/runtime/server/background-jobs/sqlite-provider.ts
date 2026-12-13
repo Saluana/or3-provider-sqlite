@@ -354,8 +354,13 @@ const stopJob = `WITH stop(at) AS (VALUES (?)) UPDATE background_jobs SET
         WHEN json_type(execution_json, '$.delegationWait') = 'object'
         THEN json_set(execution_json, '$.delegationWait.nextCheckAt', (SELECT at FROM stop)) ELSE execution_json END,
     history_phase = CASE WHEN ${leasedChat} THEN history_phase
-        WHEN generation_id IS NOT NULL AND COALESCE(history_phase, 'ready') = 'ready' THEN 'finalization_pending'
-        ELSE history_phase END
+        WHEN generation_id IS NOT NULL AND COALESCE(history_phase, 'ready') = 'ready'
+          AND COALESCE(json_type(execution_json, '$.history'), '') != 'null' THEN 'finalization_pending'
+        ELSE history_phase END,
+    delegation_history_retry_at = CASE WHEN ${leasedChat} THEN delegation_history_retry_at
+        WHEN generation_id IS NOT NULL AND COALESCE(history_phase, 'ready') = 'ready'
+          AND COALESCE(json_type(execution_json, '$.history'), '') != 'null' THEN 0
+        ELSE delegation_history_retry_at END
     WHERE id = ? AND user_id = ? AND status = 'streaming'`;
 
 // A parked tool can become runnable after admission. Count occupied slots
@@ -417,6 +422,11 @@ const INSERT_JOB_IF_CAPACITY = `INSERT INTO background_jobs (
   ON CONFLICT(idempotency_key) DO NOTHING
   RETURNING id`;
 
+// Older admission writers could leave a cancelled generation in ready.
+const pendingHistory = `(history_phase IN ('admission_pending', 'finalization_pending')
+    OR (history_phase = 'ready' AND status != 'streaming'
+        AND json_type(execution_json, '$.history') = 'object'))`;
+
 export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
     readonly name = 'sqlite';
 
@@ -441,6 +451,9 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
         const config = getJobConfig();
         const execution = params.execution;
         if (execution && 'history' in execution && execution.history) {
+            if (typeof params.syncProviderId !== 'string' || !params.syncProviderId.trim()) {
+                throw new Error('Canonical background history requires syncProviderId');
+            }
             const history = parseChatGenerationAdmissionEnvelope(execution.history);
             for (const [tableName,row] of [['threads',history.thread],['messages',history.userMessage],['messages',history.assistantMessage]] as const) {
                 if (!row) continue;
@@ -1565,7 +1578,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
             (await run(
                 `UPDATE background_jobs SET status = ?, content = ?, reasoning = ?,
                     tool_calls_json = ?, usage_json = COALESCE(?, usage_json), error = ?, completed_at = ?,
-                    history_phase = 'finalization_pending',
+                    history_phase = 'finalization_pending', delegation_history_retry_at = 0,
                     last_activity_at = ?, lease_owner = NULL, lease_expires_at = NULL
                  WHERE ${where}`,
                 ...values
@@ -1588,19 +1601,50 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
         return (await run(`UPDATE background_jobs SET history_phase = ?, delegation_history_retry_at = 0 WHERE ${where}`, ...values)) > 0;
     }
 
+    async completeAdmissionHistoryPhase(jobId: string, userId: string): Promise<BackgroundJob | null> {
+        await run(
+            `UPDATE background_jobs
+             SET history_phase = CASE WHEN status = 'streaming' THEN 'ready' ELSE 'finalization_pending' END,
+                 delegation_history_retry_at = 0
+             WHERE id = ? AND user_id = ? AND history_phase = 'admission_pending'`,
+            jobId, userId
+        );
+        const row = await one<JobRow>(
+            'SELECT * FROM background_jobs WHERE id = ? AND user_id = ?',
+            jobId, userId
+        );
+        return row ? toJob(row) : null;
+    }
+
+    async deferHistoryRetry(jobId: string, userId: string, options?: { minDelayMs?: number }): Promise<void> {
+        const minDelay = typeof options?.minDelayMs === 'number' && Number.isFinite(options.minDelayMs)
+            ? Math.max(0, options.minDelayMs) : 0;
+        const now = Date.now();
+        await run(
+            `UPDATE background_jobs
+             SET delegation_history_retry_at = MAX(delegation_history_retry_at,
+                 CASE WHEN json_extract(execution_json, '$.delegationRecoveryPolicy') = 'v1'
+                      THEN ? ELSE ? END)
+             WHERE id = ? AND user_id = ? AND ${pendingHistory}`,
+            now + Math.max(30_000, minDelay),
+            now + Math.max(15_000, minDelay),
+            jobId, userId
+        );
+    }
+
     async deferDelegationHistory(input: { jobId: string; userId: string; generationId: string;
         phase: 'admission_pending' | 'finalization_pending' }): Promise<boolean> {
         if (!['admission_pending', 'finalization_pending'].includes(input.phase)) return false;
-        return (await run(`UPDATE background_jobs SET delegation_history_retry_at = ?
+        return (await run(`UPDATE background_jobs SET delegation_history_retry_at = MAX(delegation_history_retry_at, ?)
             WHERE id = ? AND user_id = ? AND generation_id = ? AND history_phase = ?
               AND json_extract(execution_json, '$.delegationRecoveryPolicy') = 'v1'`,
             Date.now() + 30_000, input.jobId, input.userId, input.generationId, input.phase)) > 0;
     }
 
     async getPendingHistoryJobs(limit: number): Promise<BackgroundJob[]> {
-        const rows = await all<JobRow>(
-            `SELECT * FROM background_jobs
-             WHERE history_phase IN ('admission_pending', 'finalization_pending')
+        const pageSize = Math.max(1, Math.min(100, Math.floor(limit)));
+        const query = `SELECT * FROM background_jobs
+             WHERE ${pendingHistory}
                AND NOT EXISTS (SELECT 1 FROM background_job_execution_quarantine AS evidence
                    WHERE evidence.job_id = background_jobs.id)
                AND json_type(execution_json, '$.delegationQuarantinedAt') IS NULL
@@ -1616,11 +1660,50 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                    AND json_extract(execution_json, '$.delegationTerminalProjection.workspaceRevision') NOT GLOB '*[^0-9]*'
                    AND (json_extract(execution_json, '$.delegationTerminalProjection.workspaceRevision') = '0'
                      OR substr(json_extract(execution_json, '$.delegationTerminalProjection.workspaceRevision'), 1, 1) != '0')))
-             ORDER BY started_at ASC
-             LIMIT ?`,
-            Date.now(), Math.max(1, Math.min(100, Math.floor(limit)))
-        );
-        return rows.map(toJob);
+             ORDER BY CASE WHEN delegation_history_retry_at = 0 THEN started_at ELSE delegation_history_retry_at END ASC,
+                      started_at ASC, id ASC
+             LIMIT ?`;
+
+        for (let attempt = 0; attempt < 5; attempt++) {
+            const rows = await all<JobRow>(query, Date.now(), pageSize);
+            const result: BackgroundJob[] = [];
+            let blockedAny = false;
+            for (const row of rows) {
+                const job = toJob(row);
+                const hasCanonicalHistory = Boolean(
+                    job.execution && typeof job.execution === 'object' && 'history' in job.execution && job.execution.history
+                );
+                if (hasCanonicalHistory && (!row.sync_provider_id || !row.sync_provider_id.trim())) {
+                    const updated = await run(
+                        `UPDATE background_jobs
+                         SET history_phase = 'blocked', delegation_history_retry_at = 0
+                         WHERE id = ? AND ${pendingHistory}
+                           AND sync_provider_id IS ?`,
+                        row.id, row.sync_provider_id
+                    );
+                    if (updated > 0) {
+                        blockedAny = true;
+                        console.warn(`[background-jobs] Blocked unroutable canonical history job without syncProviderId (job ${row.id}).`);
+                    }
+                    continue;
+                }
+                if (row.history_phase === 'ready' && row.status !== 'streaming' && hasCanonicalHistory) {
+                    const updated = await run(
+                        `UPDATE background_jobs
+                         SET history_phase = 'finalization_pending'
+                         WHERE id = ? AND history_phase = 'ready' AND status != 'streaming'`,
+                        row.id
+                    );
+                    if (updated > 0) {
+                        result.push({ ...job, historyPhase: 'finalization_pending' });
+                    }
+                    continue;
+                }
+                result.push(job);
+            }
+            if (!blockedAny || result.length >= pageSize) return result;
+        }
+        return [];
     }
 
     async cleanupExpired(): Promise<number> {
@@ -1634,8 +1717,15 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                 history_phase = CASE
                     WHEN generation_id IS NOT NULL
                       AND COALESCE(history_phase, 'ready') = 'ready'
+                      AND COALESCE(json_type(execution_json, '$.history'), '') != 'null'
                     THEN 'finalization_pending'
-                    ELSE history_phase END
+                    ELSE history_phase END,
+                delegation_history_retry_at = CASE
+                    WHEN generation_id IS NOT NULL
+                      AND COALESCE(history_phase, 'ready') = 'ready'
+                      AND COALESCE(json_type(execution_json, '$.history'), '') != 'null'
+                    THEN 0
+                    ELSE delegation_history_retry_at END
              WHERE status = 'streaming' AND last_activity_at <= ?
                AND delegation_wait_active = 0 AND json_type(execution_json, '$.delegationWait') IS NULL`,
             serializeError(Object.assign(new Error('Model request outcome is unknown.'), { code: 'ERR_MODEL_OUTCOME_UNKNOWN', retryable: false }), { source: 'provider' }),
@@ -1656,7 +1746,8 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                ))
                AND (
                  history_phase IS NULL
-                 OR history_phase IN ('ready', 'committed', 'superseded')
+                 OR history_phase IN ('committed', 'superseded')
+                 OR (history_phase = 'ready' AND COALESCE(json_type(execution_json, '$.history'), 'null') = 'null')
                )`,
             now - config.completedJobRetentionMs
         );
@@ -1679,7 +1770,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
             // The host also waits for tracked execution and history writes.
             const row = await one<{ total: number }>(
                 `SELECT COUNT(*) AS total FROM background_jobs
-                 WHERE (status = 'streaming' OR history_phase IN ('admission_pending', 'finalization_pending')
+                 WHERE (status = 'streaming' OR ${pendingHistory}
                      OR delegation_wait_active = 1 OR json_type(execution_json, '$.delegationWait') IS NOT NULL)
                  AND NOT (
                      COALESCE(kind, 'chat') = 'chat'
@@ -1698,7 +1789,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                 (SELECT COUNT(*) FROM background_jobs WHERE status = 'streaming') +
                 (SELECT COUNT(*) FROM background_jobs
                  WHERE status != 'streaming' AND (
-                     history_phase IN ('admission_pending', 'finalization_pending')
+                     ${pendingHistory}
                      OR delegation_wait_active = 1 OR json_type(execution_json, '$.delegationWait') IS NOT NULL
                  )) AS total`
         );

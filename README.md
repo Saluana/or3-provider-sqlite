@@ -509,6 +509,10 @@ Migration 031 adds the upload ledger and restore tickets. Normal generation tran
 
 Background history admission and finalization failures expose structured codes for validation, authorization, conflicts, and supersession. Transient SQLite failures retain their original errors for retry.
 
+`completeAdmissionHistoryPhase` uses an owner-scoped update and read, advancing streaming jobs to `ready` and already-terminal jobs directly to `finalization_pending`. `getPendingHistoryJobs` repairs legacy terminal `ready` jobs with canonical history to `finalization_pending`, transitions legacy canonical rows missing `syncProviderId` to a retained `blocked` state, and rejects new canonical job creation without `syncProviderId`. Cleanup retains pending and blocked canonical history rows until committed or superseded while deleting expired non-canonical rows (including explicit JSON `null` history).
+
+`deferHistoryRetry` delays failed history delivery by at least 15 seconds without shortening longer existing retry deadlines (such as the 30-second delegation retry policy). Pending scans order eligible work by effective eligibility time (`started_at` for untried work, `delegation_history_retry_at` for due retries) with deterministic tie-breakers so neither failing jobs nor sustained fresh arrivals starve other workspaces.
+
 The dormant generation coordinator now exposes `retainedGenerationQuotaVersion: 1`.
 It charges allocations and Trash through the existing retained ledger and only
 releases enrolled-object charges after confirmed removal acknowledgement. Restores

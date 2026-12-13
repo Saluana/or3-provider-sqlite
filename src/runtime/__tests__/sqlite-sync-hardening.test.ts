@@ -198,7 +198,7 @@ describe.each(['native', 'd1'])('%s matched sync contract', driver => {
         expect(await raw.prepare('SELECT count(*) AS n FROM change_log').get()).toEqual({n:0});
         expect(await raw.prepare('SELECT fingerprint FROM background_generation_receipts').get()).toEqual({fingerprint});
         const provider = new SqliteBackgroundJobProvider();
-        await expect(provider.createJob({userId:'owner',threadId:'thread',messageId:'assistant',model:'test',kind:'chat',generationId:history.generationId,
+        await expect(provider.createJob({userId:'owner',threadId:'thread',messageId:'assistant',model:'test',kind:'chat',generationId:history.generationId,syncProviderId:'sqlite',
             execution:{version:1,workspaceId:scope.workspaceId,body:{model:'test',messages:[]},apiKeyCiphertext:'test',referer:'https://example.test',history}} as never)).resolves.toEqual(expect.any(String));
         expect(JSON.stringify(history)).toBe(original);
         history.generationId = 'fresh-generation';
@@ -508,7 +508,7 @@ describe.each(['native', 'd1'])('%s matched sync contract', driver => {
         if (fault === 'timestamp') delete (history.assistantMessage as Partial<typeof history.assistantMessage>).updated_at;
         if (fault === 'device') history.generationId = 'g'.repeat(246);
         const provider = new SqliteBackgroundJobProvider();
-        await expect(provider.createJob({userId:'test',threadId:'thread',messageId:'assistant',model:'test',kind:'chat',generationId:'generation',
+        await expect(provider.createJob({userId:'test',threadId:'thread',messageId:'assistant',model:'test',kind:'chat',generationId:'generation',syncProviderId:'sqlite',
             execution:{version:1,workspaceId:scope.workspaceId,body:{model:'test',messages:[]},apiKeyCiphertext:'test',referer:'https://example.test',history}} as never)).rejects.toThrow();
         expect(await raw.prepare('SELECT count(*) AS n FROM background_jobs').get()).toEqual({n:0});
     });
