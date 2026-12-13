@@ -57,6 +57,7 @@ const REQUIRED_SCHEMA_TABLES = [
     'connect_environments',
     'rate_limits',
     'background_jobs',
+    'background_job_controls',
     'background_job_execution_quarantine',
     'background_admission_cancels',
     'background_generation_receipts',
@@ -87,6 +88,7 @@ import * as m037 from './migrations/037_workspace_members_by_user';
 import { readHistoryIncarnation } from '../sync/history-incarnation';
 
 import * as m038 from './migrations/038_workspace_templates';
+import * as m039 from './migrations/039_background_job_controls';
 
 const migrations: Record<string, Migration> = {
     '001_init': m001,
@@ -127,6 +129,7 @@ const migrations: Record<string, Migration> = {
     '036_sync_history_incarnation': m036,
     '037_workspace_members_by_user': m037,
     '038_workspace_templates': m038,
+    '039_background_job_controls': m039,
 };
 
 class StaticMigrationProvider implements MigrationProvider {

@@ -11,6 +11,7 @@ import {
     initializeSqliteDb,
 } from '../server/db/kysely';
 import { runMigrations } from '../server/db/migrate';
+import { down as rollbackControls } from '../server/db/migrations/039_background_job_controls';
 import { down as rollbackStorage } from '../server/db/migrations/030_storage_generations';
 import { down as rollbackObservations } from '../server/db/migrations/032_sync_observations';
 import { down as rollbackUploads } from '../server/db/migrations/031_storage_generation_uploads';
@@ -39,6 +40,45 @@ describe('SQLite migration integrity boundaries', () => {
         const result = await new Migrator({ db, provider: historicalProvider }).migrateTo(name);
         if (result.error) throw result.error;
     }
+
+    it.each(['native', 'd1'])('backfills and tracks lightweight job controls on %s', async driver => {
+        const d1 = driver === 'd1' ? createD1TestDatabase() : undefined;
+        try {
+            const db = await initializeSqliteDb(d1 ? { driver: 'd1', d1Database: d1.database } : { path: ':memory:' });
+            const migrationDb = db as unknown as Kysely<unknown>;
+            await migrateThrough(migrationDb, '038_workspace_templates');
+            await sql`INSERT INTO background_jobs
+                (id, user_id, thread_id, message_id, model, status, started_at, last_activity_at, execution_json)
+                VALUES ('job', 'owner', 't', 'm', 'model', 'streaming', 1, 1, '{"workspaceId":"ws"}')`.execute(db);
+            await runMigrations(db);
+            const provider = new SqliteBackgroundJobProvider();
+            const read = (user = 'owner') => provider.getJobControl('job', user);
+            expect(await read('foreign')).toBeNull();
+            expect(await read('*')).toStrictEqual({ status: 'streaming', attempts: 0,
+                leaseOwner: undefined, workspaceId: 'ws', revision: 0 });
+            await expect(provider.getJobControl('job', 'owner', AbortSignal.abort())).rejects.toMatchObject({ name: 'AbortError' });
+            let revision = 0;
+            for (const change of [
+                sql`content = 'a'`, sql`content = 'b'`, sql`reasoning = 'r'`, sql`tool_calls_json = '[]'`,
+                sql`workflow_state_json = '{}'`, sql`usage_json = '{"tokens":1}'`, sql`chunks_received = 1`,
+                sql`attempts = 1`, sql`lease_owner = 'worker'`,
+                sql`execution_json = json_set(execution_json, '$.delegationWait.revision', 1)`,
+                sql`execution_json = json_set(execution_json, '$.delegationWait.revision', 2)`,
+                sql`error = 'failure'`, sql`completed_at = 2`, sql`status = 'error'`,
+            ]) {
+                await sql`UPDATE background_jobs SET ${change} WHERE id = 'job'`.execute(db);
+                expect((await read())?.revision).toBe(++revision);
+            }
+            await sql`UPDATE background_jobs SET lease_expires_at = 3, last_activity_at = 2, content = 'b'`.execute(db);
+            expect(await read()).toStrictEqual({ status: 'error', attempts: 1, leaseOwner: 'worker', workspaceId: 'ws', revision });
+            const id = await provider.createJob({ userId: 'owner', threadId: 't', messageId: 'm2', model: 'model' });
+            expect((await provider.getJobControl(id, 'owner'))?.revision).toBe(0);
+            await sql`DELETE FROM background_jobs WHERE id = 'job'`.execute(db);
+            expect(await read()).toBeNull();
+            await migrateThrough(migrationDb, '038_workspace_templates');
+            expect((await sql`SELECT id FROM background_jobs`.execute(db)).rows).toEqual([{ id }]);
+        } finally { d1?.close(); }
+    });
 
     it.each(['native', 'd1'])('upgrades and rolls back the user membership index without changing roles on %s', async driver => {
         const d1 = driver === 'd1' ? createD1TestDatabase() : undefined;
@@ -116,7 +156,7 @@ describe('SQLite migration integrity boundaries', () => {
             expect((await sql`SELECT op_id,payload_json FROM change_log`.execute(db)).rows).toEqual([{op_id:repairedId,payload_json:'{'}]);
             expect((await sql`SELECT op_id,data_json FROM s_kv`.execute(db)).rows).toEqual([{op_id:repairedId,data_json:'{'}]);
             expect((await sql`SELECT name FROM kysely_migration WHERE name > '032_sync_observations' ORDER BY name`.execute(db)).rows).toEqual([
-                {name:'033_tool_result_operation_ids'},{name:'034_sync_intent_fingerprint'},{name:'035_sync_unavailable_records'},{name:'036_sync_history_incarnation'},{name:'037_workspace_members_by_user'},{name:'038_workspace_templates'}]);
+                {name:'033_tool_result_operation_ids'},{name:'034_sync_intent_fingerprint'},{name:'035_sync_unavailable_records'},{name:'036_sync_history_incarnation'},{name:'037_workspace_members_by_user'},{name:'038_workspace_templates'},{name:'039_background_job_controls'}]);
             const {SqliteSyncGatewayAdapter} = await import('../server/sync/sqlite-sync-gateway-adapter');
             const {readHistoryIncarnation} = await import('../server/sync/history-incarnation');
             const page = await new SqliteSyncGatewayAdapter().pull({} as H3Event,{scope:{workspaceId:'ws'},cursor:0,limit:10,historyIncarnation:await readHistoryIncarnation()});
@@ -249,6 +289,7 @@ describe('SQLite migration integrity boundaries', () => {
     it('atomically preserves original execution bytes across native migration interruptions', async () => {
         const db = await initializeSqliteDb({ path: ':memory:' });
         await runMigrations(db);
+        await rollbackControls(db as unknown as Kysely<unknown>);
         await rollbackObservations(db as unknown as Kysely<unknown>);
         await rollbackUploads(db as unknown as Kysely<unknown>);
         await rollbackStorage(db as unknown as Kysely<unknown>);
@@ -288,6 +329,7 @@ describe('SQLite migration integrity boundaries', () => {
         try {
             const db = await initializeSqliteDb({ driver: 'd1', d1Database: d1.database });
             await runMigrations(db);
+            await rollbackControls(db as unknown as Kysely<unknown>);
             await rollbackObservations(db as unknown as Kysely<unknown>);
             await rollbackUploads(db as unknown as Kysely<unknown>);
             await rollbackStorage(db as unknown as Kysely<unknown>);
@@ -320,6 +362,7 @@ describe('SQLite migration integrity boundaries', () => {
         try {
             let db = await initializeSqliteDb({ path });
             await runMigrations(db);
+            await rollbackControls(db as unknown as Kysely<unknown>);
             await rollbackObservations(db as unknown as Kysely<unknown>);
             await rollbackUploads(db as unknown as Kysely<unknown>);
             await rollbackStorage(db as unknown as Kysely<unknown>);
@@ -358,6 +401,7 @@ describe('SQLite migration integrity boundaries', () => {
             expect(getRawDb().prepare('SELECT job_id, execution_json FROM background_job_execution_quarantine ORDER BY job_id').all())
                 .toEqual([{ job_id: 'bad-active', execution_json: malformed }, { job_id: 'bad-terminal', execution_json: malformedTerminal }]);
             expect(await new SqliteBackgroundJobProvider().getShutdownBlockerCount()).toBe(3);
+            await rollbackControls(db as unknown as Kysely<unknown>);
             await rollbackObservations(db as unknown as Kysely<unknown>);
             await rollbackUploads(db as unknown as Kysely<unknown>);
             await rollbackStorage(db as unknown as Kysely<unknown>);
@@ -413,7 +457,7 @@ describe('SQLite migration integrity boundaries', () => {
             expect(getRawDb().prepare("SELECT execution_json FROM background_jobs WHERE id = 'preserved'").get())
                 .toEqual({ execution_json: '{"version":1}' });
             expect(getRawDb().prepare("SELECT name FROM kysely_migration WHERE name > '029_delegation_wait' ORDER BY name").all())
-                .toEqual([{ name: '030_storage_generations' }, { name: '031_storage_generation_uploads' }, { name: '032_sync_observations' }, { name: '033_tool_result_operation_ids' }, { name: '034_sync_intent_fingerprint' }, { name: '035_sync_unavailable_records' }, { name: '036_sync_history_incarnation' }, { name: '037_workspace_members_by_user' }, { name: '038_workspace_templates' }]);
+                .toEqual([{ name: '030_storage_generations' }, { name: '031_storage_generation_uploads' }, { name: '032_sync_observations' }, { name: '033_tool_result_operation_ids' }, { name: '034_sync_intent_fingerprint' }, { name: '035_sync_unavailable_records' }, { name: '036_sync_history_incarnation' }, { name: '037_workspace_members_by_user' }, { name: '038_workspace_templates' }, { name: '039_background_job_controls' }]);
         } finally {
             vi.restoreAllMocks();
             await destroySqliteDb();
