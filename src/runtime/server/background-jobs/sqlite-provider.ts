@@ -519,6 +519,26 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
         return row ? toJob(row) : null;
     }
 
+    async getJobControl(jobId: string, userId: string, signal?: AbortSignal) {
+        signal?.throwIfAborted();
+        const row = await one<Pick<JobRow, 'status' | 'attempts' | 'lease_owner'> & {
+            workspace_id: string | null;
+            revision: number;
+        }>(
+            `SELECT status, attempts, lease_owner, workspace_id, revision
+             FROM background_job_controls WHERE job_id = ? AND (? = '*' OR user_id = ?)`,
+            jobId, userId, userId
+        );
+        signal?.throwIfAborted();
+        return row ? {
+            status: row.status,
+            attempts: row.attempts,
+            leaseOwner: row.lease_owner ?? undefined,
+            workspaceId: row.workspace_id ?? undefined,
+            revision: row.revision,
+        } : null;
+    }
+
     async findJobByIdempotencyKey(
         idempotencyKey: string,
         userId: string

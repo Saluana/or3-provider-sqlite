@@ -253,6 +253,9 @@ Ordered migrations create and evolve all tables:
   inactivity timestamps, and worker leases
 - **018–020**: durable pre-admission cancellation, reasoning/generation history
   phases, and idempotent canonical generation-write receipts
+- **039_background_job_controls** backfills owner-scoped job controls and keeps
+  them current with triggers. Stream viewers can poll a revision without
+  loading response text or execution data. Lease renewals alone leave it unchanged.
 
 Background-job claims reset text and iteration progress back to the durable
 checkpoint when reclaiming an expired lease, matching the memory/Convex recovery

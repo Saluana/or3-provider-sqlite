@@ -307,6 +307,15 @@ export interface Or3SqliteDb {
     connect_environments: ConnectEnvironmentsTable;
     rate_limits: RateLimitsTable;
     background_jobs: BackgroundJobsTable;
+    background_job_controls: {
+        job_id: string;
+        user_id: string;
+        status: string;
+        attempts: number;
+        lease_owner: string | null;
+        workspace_id: string | null;
+        revision: Generated<number>;
+    };
     background_job_execution_quarantine: {
         job_id: string;
         execution_json: string;
