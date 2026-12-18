@@ -600,7 +600,7 @@ On OR3 Chat hosts that support Files and Projects folders, this provider syncs f
 
 ## Workspace signup templates
 
-The provider stores private template publication and setup records for OR3 workspace signup templates.
+The provider stores private template publication and setup records for OR3 workspace signup templates. OR3 Chat also uses this store for the site default selected under **Admin → Workspaces** and for each new workspace’s pending setup. The host checks the approved publication revision and sharing status before assigning a copy. The current owner can resume setup using the same workspace assignment and lease. Initial settings use the provider’s atomic compare-and-set to preserve existing choices on retry.
 
 ## Linked document previews
 
