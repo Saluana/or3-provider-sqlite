@@ -34,7 +34,6 @@ import { sqliteBackgroundJobProvider } from '../background-jobs/sqlite-provider'
 import { useRuntimeConfig } from '#imports';
 
 const SQLITE_PROVIDER_ID = 'sqlite';
-let d1RuntimeInitialization: Promise<void> | undefined;
 
 type RuntimeConfigWithSync = {
     auth?: { enabled?: boolean };
@@ -147,6 +146,7 @@ export default defineNitroPlugin(async (nitroApp) => {
     // but their I/O must happen inside a Worker request context. Keep normal
     // runtimes eager and make D1 initialization/migrations first-request work.
     if (driver === 'd1') {
+        let d1RuntimeInitialization: Promise<void> | undefined;
         let nextSnapshotCleanup = 0;
         nitroApp.hooks.hook('request', async () => {
             d1RuntimeInitialization ??= initializeSqliteDb().then(runMigrations);
