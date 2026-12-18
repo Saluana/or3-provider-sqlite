@@ -63,6 +63,8 @@ export default defineNitroPlugin(async (nitroApp) => {
     if (!workspaceSelected && !connectSelected && !backgroundJobsSelected && !limitsSelected)
         return;
 
+    // Match Chat's validation-only startup without requiring a newer host API.
+    const validationOnly = process.env.OR3_CLOUD_UPDATE_VALIDATION === 'true';
     const driver = getSqliteDriver();
     if (driver === 'd1' && connectSelected) {
         throw new Error(
@@ -149,7 +151,7 @@ export default defineNitroPlugin(async (nitroApp) => {
         nitroApp.hooks.hook('request', async () => {
             d1RuntimeInitialization ??= initializeSqliteDb().then(runMigrations);
             await d1RuntimeInitialization;
-            if (Date.now() >= nextSnapshotCleanup) {
+            if (!validationOnly && Date.now() >= nextSnapshotCleanup) {
                 nextSnapshotCleanup = Date.now() + 60_000;
                 await pruneExpiredSyncSnapshots();
             }
@@ -161,6 +163,7 @@ export default defineNitroPlugin(async (nitroApp) => {
     // initialization awaits for strict provider validation to observe it.
     const db = await initializeSqliteDb();
     await runMigrations(db);
+    if (validationOnly) return;
     await pruneExpiredSyncSnapshots();
     const snapshotCleanup = setInterval(() => {
         void pruneExpiredSyncSnapshots().catch(error => {

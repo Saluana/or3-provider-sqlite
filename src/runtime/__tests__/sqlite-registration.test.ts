@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SqliteAuthWorkspaceStore } from '../server/auth/sqlite-auth-workspace-store';
 import type { RateLimitProvider } from '~~/server/utils/rate-limit/types';
 import type * as ChatRuntime from '../../shims/or3-chat-test-runtime';
+import * as snapshots from '../server/sync/sqlite-sync-gateway-adapter';
 import register from '../server/plugins/register';
 import * as sqliteDb from '../server/db/kysely';
 import { createD1TestDatabase } from '../../../test/support/d1-test-database';
@@ -102,6 +103,17 @@ describe('SQLite Nitro startup registration', () => {
         vi.unstubAllEnvs();
     });
 
+    it.each(['true', 'false'])('guards startup cleanup when validation mode is %s', async mode => {
+        vi.stubEnv('OR3_CLOUD_UPDATE_VALIDATION', mode);
+        const prune = vi.spyOn(snapshots, 'pruneExpiredSyncSnapshots');
+        const timers = vi.spyOn(globalThis, 'setInterval');
+        await start();
+        expect(sqliteDb.getSqliteDb()).toBeDefined();
+        const expected = mode === 'true' ? 0 : 1;
+        expect(prune).toHaveBeenCalledTimes(expected);
+        expect(timers.mock.calls.filter(([, delay]) => delay === 60_000)).toHaveLength(expected);
+    });
+
     it.each(['basic-auth', 'clerk'])(
         'provisions %s accounts with conversation transfer disabled',
         async (provider) => {
@@ -174,7 +186,9 @@ describe('SQLite Nitro startup registration', () => {
         expect(() => sqliteDb.getSqliteDb()).toThrow('SQLite DB not initialized');
     });
 
-    it('registers D1 workspace storage before initializing in request context', async () => {
+    it.each(['true', 'false'])('initializes D1 on request and guards cleanup when validation mode is %s', async mode => {
+        vi.stubEnv('OR3_CLOUD_UPDATE_VALIDATION', mode);
+        const prune = vi.spyOn(snapshots, 'pruneExpiredSyncSnapshots');
         vi.stubEnv('OR3_SQLITE_DRIVER', 'd1');
         const d1 = createD1TestDatabase();
         const initialize = sqliteDb.initializeSqliteDb;
@@ -191,6 +205,7 @@ describe('SQLite Nitro startup registration', () => {
             await requests[0]!();
             await provision('clerk');
             await requests[0]!();
+            expect(prune).toHaveBeenCalledTimes(mode === 'true' ? 0 : 1);
             expect(initialization).toHaveBeenCalledTimes(1);
         } finally {
             await sqliteDb.destroySqliteDb();
