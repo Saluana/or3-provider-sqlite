@@ -58,8 +58,9 @@ import type {
     SnapshotResponse,
     SyncChange,
 } from '~~/shared/sync/types';
-import { getSqliteDb, getRawDb, isD1Driver } from '../db/kysely';
+import { getSqliteDb, getRawDb, isD1Driver, withNativeConnection } from '../db/kysely';
 import { d1All, d1Batch, d1Run, type D1SqlStatement } from '../db/d1';
+import { generationHashSql, validGenerationHashSql } from '../db/storage-generation-guards';
 import { SYNCED_TABLE_MAP, ALLOWED_SYNC_TABLES } from '../db/schema';
 import { emitWebhookSystemHook } from '~~/server/utils/webhooks/runtime';
 import { resolveHookEmission, type HookEmission } from './sync-hook';
@@ -93,6 +94,28 @@ const MAX_SYNC_RETENTION_SECONDS = 365 * 24 * 60 * 60;
 const MAX_SYNC_PAYLOAD_BYTES = 256 * 1024;
 const MAX_SYNC_PAGE_BYTES = 1024 * 1024;
 const jsonBytes = (value: unknown): number => new TextEncoder().encode(JSON.stringify(value)).byteLength;
+
+function splitPushBatch(): never {
+    throw createError({ statusCode: 413, statusMessage: 'Split sync push batch' });
+}
+
+// Reserve space for the outer version, history and result-array envelope.
+// Count repeated op ids too, since the wire response contains every slot.
+function pushBudget(indices: Map<string, number[]>) {
+    let remaining = 2 * MAX_SYNC_PAGE_BYTES - 1024;
+    return (result: PushResult['results'][number], copies = indices.get(result.opId)?.length ?? 1) => {
+        remaining -= (jsonBytes(result) + 1) * copies;
+        return remaining >= 0;
+    };
+}
+
+function conflictFields(winner: PushWinner | undefined, legacyPayload: boolean) {
+    return {
+        winner,
+        ...(legacyPayload && winner?.kind === 'put' ? { payload: winner.payload } : {}),
+    };
+}
+
 
 // Consumed uploads occupy quota until canonical metadata arrives or their
 // authorization expires. Exact receipt retries share that original lifetime.
@@ -145,6 +168,26 @@ type SnapshotHeaderRow = {
 
 type PayloadSizeRow = { payload_bytes: number; metadata_bytes: number };
 const PULL_METADATA_BYTES = syncMetadataBytes('table_name','pk','id','op','clock','hlc','device_id','op_id');
+type PullWindowRow = PayloadSizeRow & {
+    oldest: number | null;
+    head: number;
+    incarnation: string;
+    version: number | null;
+    server_version: number;
+    id: string;
+    table_name: string;
+    pk: string;
+    op: string;
+    clock: number;
+    hlc: string;
+    device_id: string;
+    op_id: string;
+    payload_json: string | null;
+    pk_hex: string;
+    table_hex: string;
+    notification_owner: string | null;
+};
+
 const SNAPSHOT_METADATA_BYTES = syncMetadataBytes('table_name','pk','kind','clock','hlc','op_id','server_deleted_at');
 
 // Read only a bounded amount of payload data across the database boundary.
@@ -342,7 +385,7 @@ export async function pruneExpiredSyncSnapshots(): Promise<void> {
     if (isD1Driver()) {
         await d1Run('DELETE FROM sync_snapshots WHERE expires_at <= ?', nowEpoch());
     } else {
-        getRawDb().prepare('DELETE FROM sync_snapshots WHERE expires_at <= ?').run(nowEpoch());
+        await withNativeConnection(() => getRawDb().prepare('DELETE FROM sync_snapshots WHERE expires_at <= ?').run(nowEpoch()));
     }
 }
 
@@ -505,6 +548,158 @@ function snapshotNotificationOwnerClause(
         sql: ` AND ${notificationOwnerSql(jsonExpr)} = ?`,
         params: [userId],
     };
+}
+
+// This exact internal value is created only by a delete INSERT with no
+// materialized source. It cannot be a valid file put (which requires a hash).
+// Never infer provenance from a legacy '{}' or other invalid metadata.
+const FILE_DELETE_PLACEHOLDER = '{"__or3_file_delete_without_metadata":1}';
+
+const noOriginal = `materialized.data_json = '${FILE_DELETE_PLACEHOLDER}'
+    AND ${validGenerationHashSql('materialized.id')}
+    AND ${['retained_storage', 'storage_object_heads', 'storage_object_generations',
+        'storage_generation_uploads', 'upload_intents'].map(table => `NOT EXISTS (
+        SELECT 1 FROM ${table} AS original
+        WHERE original.workspace_id = materialized.workspace_id
+          AND original.hash = ${generationHashSql('materialized.id')}
+    )`).join(' AND ')}`;
+
+/** One projection for live and backup snapshots on both SQLite drivers. */
+function snapshotCaptureStatements(
+    tables: string[],
+    snapshotId: string,
+    workspaceId: string,
+    snapshotUserId: string | undefined,
+    retainedFiles: boolean
+): D1SqlStatement[] {
+    const statements: D1SqlStatement[] = [];
+    for (const tableName of tables) {
+        const materializedTable = SYNCED_TABLE_MAP[tableName];
+        if (!materializedTable) {
+            throw new Error(`Missing materialized table for ${tableName}`);
+        }
+        const archiveFile = retainedFiles && tableName === 'file_meta';
+        const liveOwner = snapshotNotificationOwnerClause(
+            tableName,
+            'data_json',
+            snapshotUserId
+        );
+        const deletedOwner = snapshotNotificationOwnerClause(
+            tableName,
+            'materialized.data_json',
+            snapshotUserId
+        );
+        const strongerDelete = `(typeof(materialized.clock) = 'integer'
+            AND materialized.clock BETWEEN 0 AND 9007199254740991
+            AND ${lwwExcludedWins('materialized').replaceAll('excluded.', 'tombstone.')})`;
+        // A corrupt delete flag needs evidence. Do not infer a deletion
+        // from its truthiness or discard the original source bytes.
+        const strongest = `NOT EXISTS (
+            SELECT 1 FROM tombstones AS tombstone
+            WHERE tombstone.workspace_id = materialized.workspace_id
+              AND tombstone.table_name = ? AND tombstone.pk = materialized.id
+              AND ${strongerDelete}
+        )`;
+        // A tombstone alone cannot prove notification ownership.
+        const orphanFilter = tableName === 'notifications'
+            ? ` AND EXISTS (SELECT 1 FROM s_notifications AS materialized
+                WHERE materialized.workspace_id = tombstone.workspace_id
+                  AND materialized.id = tombstone.pk${deletedOwner.sql})`
+            : '';
+        statements.push(
+            {
+                sql: `INSERT INTO sync_snapshot_items (
+                    snapshot_id, table_name, pk, kind, payload_json,
+                    clock, hlc, op_id, server_deleted_at, source_payload_json
+                )
+                SELECT
+                    ?, ?, id, 'row', CASE WHEN deleted = 0 THEN data_json END,
+                    clock,
+                    CASE WHEN hlc <> '' THEN hlc ELSE 'legacy:0' END,
+                    CASE
+                        WHEN op_id <> '' THEN op_id
+                        ELSE 'legacy:${tableName}:' || id || ':' || clock || ':' || hlc
+                    END,
+                    CASE WHEN deleted IS NOT 0 THEN deleted END,
+                    CASE WHEN deleted IS NOT 0 THEN data_json END
+                FROM "${materializedTable}" AS materialized
+                WHERE workspace_id = ? AND deleted IS NOT 1
+                  AND (deleted IS NOT 0 OR ${strongest})${liveOwner.sql}`,
+                parameters: [snapshotId, tableName, workspaceId, tableName, ...liveOwner.params],
+            },
+            {
+                sql: `INSERT INTO sync_snapshot_items (
+                    snapshot_id, table_name, pk, kind, payload_json,
+                    clock, hlc, op_id, server_deleted_at, source_payload_json
+                )
+                SELECT
+                    ?, ?, materialized.id,
+                    ${archiveFile ? `CASE WHEN ${noOriginal} THEN 'tombstone' ELSE 'row' END` : "'tombstone'"},
+                    ${archiveFile ? "CASE WHEN length(cast(materialized.data_json AS blob)) <= 262144 AND json_valid(materialized.data_json) THEN json_set(materialized.data_json, '$.deleted', json('true'), '$.clock', materialized.clock, '$.hlc', materialized.hlc, '$.op_id', materialized.op_id, '$.updated_at', materialized.updated_at) ELSE materialized.data_json END" : 'NULL'},
+                    materialized.clock,
+                    CASE
+                        WHEN materialized.hlc <> '' THEN materialized.hlc
+                        ELSE 'legacy:0'
+                    END,
+                    CASE
+                        WHEN materialized.op_id <> '' THEN materialized.op_id
+                        ELSE 'legacy:tombstone:${tableName}:' || materialized.id || ':' || materialized.clock
+                    END,
+                    MAX(0, COALESCE(
+                        (
+                            SELECT tombstone.deleted_at
+                            FROM tombstones AS tombstone
+                            WHERE tombstone.workspace_id = materialized.workspace_id
+                              AND tombstone.table_name = ?
+                              AND tombstone.pk = materialized.id
+                              AND tombstone.op_id = materialized.op_id
+                            LIMIT 1
+                        ),
+                        materialized.updated_at,
+                        materialized.created_at,
+                        0
+                    )),
+                    ${archiveFile ? 'materialized.data_json' : 'NULL'}
+                FROM "${materializedTable}" AS materialized
+                WHERE materialized.workspace_id = ? AND materialized.deleted = 1 AND ${strongest}${deletedOwner.sql}`,
+                parameters: [
+                    snapshotId,
+                    tableName,
+                    tableName,
+                    workspaceId,
+                    tableName,
+                    ...deletedOwner.params,
+                ],
+            },
+            {
+                sql: `INSERT INTO sync_snapshot_items (
+                    snapshot_id, table_name, pk, kind, payload_json,
+                    clock, hlc, op_id, server_deleted_at
+                )
+                SELECT
+                    ?, ?, tombstone.pk, 'tombstone', NULL,
+                    tombstone.clock,
+                    CASE WHEN tombstone.hlc <> '' THEN tombstone.hlc ELSE 'legacy:0' END,
+                    CASE
+                        WHEN tombstone.op_id <> '' THEN tombstone.op_id
+                        ELSE 'legacy:tombstone:${tableName}:' || tombstone.pk || ':' || tombstone.clock
+                    END,
+                    MAX(0, tombstone.deleted_at)
+                FROM tombstones AS tombstone
+                WHERE tombstone.workspace_id = ?
+                  AND tombstone.table_name = ?
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM "${materializedTable}" AS materialized
+                      WHERE materialized.workspace_id = tombstone.workspace_id
+                        AND materialized.id = tombstone.pk
+                        AND (materialized.deleted IS NULL OR materialized.deleted NOT IN (0, 1) OR NOT ${strongerDelete})
+                  )${orphanFilter}`,
+                parameters: [snapshotId, tableName, workspaceId, tableName, ...deletedOwner.params],
+            }
+        );
+    }
+    return statements;
 }
 
 function validatePushOperation(workspaceId: string, op: PendingOp): string | undefined {
@@ -1035,7 +1230,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         signal?.throwIfAborted();
         if (isD1Driver()) return { status: 'scope_incomplete' };
         const raw = getRawDb();
-        const result = raw.transaction(() => {
+        const result = await withNativeConnection(() => raw.transaction(() => {
             this.requireCanonicalReader(raw, actor);
             const counter = raw.prepare('SELECT value FROM server_version_counter WHERE workspace_id = ?').get(actor.workspaceId) as { value: number } | undefined;
             const revision = String(counter?.value ?? 0);
@@ -1082,7 +1277,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
             return { status: 'ok' as const, revision, messages, next_cursor: messages.length === query.limit && last
                 ? seek ? encodeCanonicalChatSeek({ ...seek, key: [Number(last.index), String(last.order_key ?? ''), last.id] })
                     : JSON.stringify([query.thread_id, last.index, last.order_key ?? '', last.id]) : undefined };
-        })();
+        })());
         signal?.throwIfAborted(); return result;
     }
 
@@ -1105,7 +1300,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         identity: Pick<ChatGenerationAdmissionEnvelope, 'admissionId' | 'generationId' | 'messageId' | 'threadId'>,
         admission?: ChatGenerationAdmissionEnvelope): Promise<boolean> {
         const raw = getRawDb();
-        return raw.transaction(() => {
+        return withNativeConnection(() => raw.transaction(() => {
             const role = this.requireCanonicalReader(raw, actor);
             const receipt = raw.prepare(`SELECT a.id, a.fingerprint FROM background_generation_receipts a
                 JOIN background_generation_receipts f USING (workspace_id, generation_id)
@@ -1119,7 +1314,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
             if (admission && receipt.fingerprint !== createHash('sha256').update(stableJson(admission)).digest('hex'))
                 throw Object.assign(new Error('Conflicting background admission replay'), { code: 'CONFLICT' });
             return true;
-        })();
+        })());
     }
 
     async admitChatGeneration(
@@ -1135,7 +1330,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
             .update(stableJson(admission))
             .digest('hex');
         const hookEmissions: HookEmission[] = [];
-        const result = raw.transaction(() => {
+        const result = await withNativeConnection(() => raw.transaction(() => {
             this.assertCanonicalActor(actor);
             const receipt = raw
                 .prepare(
@@ -1302,7 +1497,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                  VALUES (?, ?, ?, 'admission', ?, 'admitted', ?, ?)`
             ).run(admissionReceiptId(actor, admission), admission.workspaceId, admission.generationId, fingerprint, finalVersion, now);
             return { status: 'admitted' as const, replayed: false, serverVersion: finalVersion };
-        }).immediate();
+        }).immediate());
         for (const emission of hookEmissions) {
             try {
                 await emitWebhookSystemHook(emission.hookName, emission.payload);
@@ -1327,7 +1522,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         const raw = getRawDb();
         // Preconditions may change on replay; the admission and result may not.
         const fingerprint = backgroundFinalizationFingerprint(input);
-        return raw.transaction(() => {
+        return withNativeConnection(() => raw.transaction(() => {
             this.assertCanonicalActor(actor);
             const receipt = raw
                 .prepare(
@@ -1465,7 +1660,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                  VALUES (?, ?, ?, 'finalization', ?, 'committed', ?, ?)`
             ).run(uid(), admission.workspaceId, admission.generationId, fingerprint, serverVersion, now);
             return { status: 'committed' as const, replayed: false, serverVersion };
-        }).immediate();
+        }).immediate());
     }
 
     private assertRetainedToolParent(actor: CanonicalHistoryActor, admission: ChatGenerationAdmissionEnvelope): void {
@@ -1510,7 +1705,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
             row.id !== input.rows[index]?.id || row.name !== input.rows[index]?.name || row.value !== input.rows[index]?.value))
             throw Object.assign(new Error('Invalid tool result identity'), { code: 'VALIDATION_ERROR' });
         const raw = getRawDb();
-        raw.transaction(() => {
+        await withNativeConnection(() => raw.transaction(() => {
             this.assertRetainedToolParent(actor, admission);
             const newRows: ToolResultArtifactRow[] = [];
             for (const row of input.rows) {
@@ -1550,7 +1745,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                     .run(uid(), admission.workspaceId, baseVersion + index + 1, row.id, payloadJson, row.clock, hlc,
                         backgroundHistoryDeviceId(admission.generationId), opId, now);
             });
-        }).immediate();
+        }).immediate());
     }
 
     /** Resolve one bounded artifact in a single authorized canonical snapshot. */
@@ -1567,7 +1762,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         if (!manifest || manifest.threadId !== admission.threadId)
             throw Object.assign(new Error('Invalid tool result reference'), { code: 'VALIDATION_ERROR' });
         const raw = getRawDb();
-        return raw.transaction(() => {
+        return withNativeConnection(() => raw.transaction(() => {
             this.assertRetainedToolParent(actor, admission);
             const parts: string[] = [];
             for (let index = 0; index < manifest.parts; index++) {
@@ -1588,7 +1783,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                 parentAssistantId: admission.messageId, callId: input.callId }))
                 throw Object.assign(new Error('Tool result is unavailable or corrupt'), { code: 'TOOL_RESULT_UNAVAILABLE' });
             return result;
-        }).immediate();
+        }).immediate());
     }
 
     async readDocumentPreview(event: H3Event, input: {
@@ -1648,7 +1843,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
             return this.reserveUploadIntentInD1(input, hash);
         }
         const raw = getRawDb();
-        raw.transaction(() => {
+        await withNativeConnection(() => raw.transaction(() => {
             const now = nowEpoch();
             raw.prepare(`UPDATE upload_intents SET status = 'expired'
                 WHERE workspace_id = ? AND status = 'active' AND expires_at <= ?`)
@@ -1673,7 +1868,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)`)
                 .run(input.intentId, input.workspaceId, hash, input.mimeType, input.sizeBytes,
                     input.sizeBytes, input.expiresAt, now);
-        })();
+        })());
     }
 
     async consumeUploadIntent(event: H3Event, input: UploadIntentConsumptionRequest): Promise<void> {
@@ -1688,7 +1883,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         const parameters = [input.storageId, now, input.intentId, input.workspaceId, now,
             hash, input.mimeType, input.sizeBytes];
         const changes = raw
-            ? raw.prepare(sql).run(...parameters).changes
+            ? await withNativeConnection(() => raw.prepare(sql).run(...parameters).changes)
             : (await d1Run(sql, ...parameters)).meta?.changes;
         if (changes === 1) return;
 
@@ -1700,7 +1895,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         const receiptParameters = [input.intentId, input.workspaceId, now, hash,
             input.mimeType, input.sizeBytes, input.storageId];
         const receipt = raw
-            ? raw.prepare(receiptSql).get(...receiptParameters)
+            ? await withNativeConnection(() => raw.prepare(receiptSql).get(...receiptParameters))
             : (await d1All(receiptSql, ...receiptParameters))[0];
         if (!receipt) {
             throw createError({ statusCode: 409, statusMessage: 'Upload intent expired, mismatched, or already consumed' });
@@ -1725,10 +1920,10 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
             }
             return;
         }
-        const result = getRawDb().prepare(`UPDATE upload_intents
+        const result = await withNativeConnection(() => getRawDb().prepare(`UPDATE upload_intents
             SET status = 'cancelled', cancelled_at = ?
             WHERE id = ? AND workspace_id = ? AND status = 'active'`)
-            .run(nowEpoch(), input.intentId, input.workspaceId);
+            .run(nowEpoch(), input.intentId, input.workspaceId));
         if (result.changes !== 1) {
             throw createError({ statusCode: 409, statusMessage: 'Upload intent is not active' });
         }
@@ -2022,8 +2217,10 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
             indicesByOpId.set(group.op.stamp.opId, group.indices);
         }
 
+        const legacyPayload = input.historyIncarnationCapability !== 'incarnation-v1';
         if (isD1Driver()) {
             return this.pushInD1({
+                legacyPayload,
                 event,
                 workspaceId,
                 uniqueOps,
@@ -2042,6 +2239,12 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         const now = nowEpoch();
 
         const uniqueResults: PushResult['results'] = [];
+        const checkBudget = pushBudget(indicesByOpId);
+        for (const result of resultSlots) if (result && !checkBudget(result, 1)) splitPushBatch();
+        const recordResult = (result: PushResult['results'][number]) => {
+            if (!checkBudget(result)) splitPushBatch();
+            uniqueResults.push(result);
+        };
         let finalServerVersion = 0;
         let advancedVersion = false;
         const hookEmissions: HookEmission[] = [];
@@ -2075,7 +2278,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                         raw.prepare(statement.sql).run(...statement.parameters!);
                         continue;
                     }
-                    uniqueResults.push(retainPushFailureNative(op,error,input)); failedBeforeAlloc.add(op.stamp.opId);
+                    recordResult(retainPushFailureNative(op,error,input)); failedBeforeAlloc.add(op.stamp.opId);
                 }
             }
             // Admission observes canonical state under the same write lock as LWW.
@@ -2104,7 +2307,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                     .get(op.pk, workspaceId) as { owner: string | null } | undefined;
                 const owner = owned?.owner;
                 if (owned && !owner) {
-                    uniqueResults.push(retainPushFailureNative(op, new StoredRecordUnavailable(
+                    recordResult(retainPushFailureNative(op, new StoredRecordUnavailable(
                         storedCanonicalSource(workspaceId, op.tableName, op.pk), 'notification_owner_unavailable'
                     ), input));
                     failedBeforeAlloc.add(op.stamp.opId);
@@ -2112,7 +2315,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                 }
                 if ((owned && owner !== userId) || (!owned && op.operation === 'delete')) {
                     failedBeforeAlloc.add(op.stamp.opId);
-                    uniqueResults.push({
+                    recordResult({
                         opId: op.stamp.opId,
                         success: false,
                         error: 'Forbidden: notification owner mismatch',
@@ -2127,7 +2330,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                 try { Object.assign(op, prepareFinalOperation(op)); }
                 catch (error) {
                     failedBeforeAlloc.add(op.stamp.opId);
-                    uniqueResults.push({ opId: op.stamp.opId, success: false, error: (error as Error).message,
+                    recordResult({ opId: op.stamp.opId, success: false, error: (error as Error).message,
                         errorCode: 'VALIDATION_ERROR' });
                 }
             }
@@ -2191,7 +2394,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                         existingLog.workspace_id !== workspaceId ||
                         existingLog.fingerprint !== intentFingerprints.get(opId)
                     ) {
-                        uniqueResults.push({
+                        recordResult({
                             opId,
                             success: false,
                             error: `Conflicting operation reuses processed op_id ${opId}`,
@@ -2200,7 +2403,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                         continue;
                     }
                     const winner = currentWinnerNative(raw, workspaceId, op.tableName, op.pk);
-                    uniqueResults.push({
+                    recordResult({
                         opId,
                         success: true,
                         serverVersion: existingLog.server_version,
@@ -2218,7 +2421,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
 
                 // Duplicate op_id in the same batch: mirror first occurrence.
                 if (processedNew.has(opId)) {
-                    uniqueResults.push({
+                    recordResult({
                         opId,
                         success: true,
                         serverVersion,
@@ -2229,7 +2432,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
 
                 const materializedTable = SYNCED_TABLE_MAP[op.tableName];
                 if (!materializedTable) {
-                    uniqueResults.push({
+                    recordResult({
                         opId,
                         success: false,
                         error: `Unknown table: ${op.tableName}`,
@@ -2268,46 +2471,42 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                     opId,
                 };
 
-                // Apply to materialized table using LWW
+                // Both writes must beat every surviving revision. A missing
+                // materialized row is not evidence that an identity is new.
+                const tombstone = raw.prepare(
+                    `SELECT clock, hlc, op_id FROM tombstones
+                     WHERE workspace_id = ? AND table_name = ? AND pk = ?`
+                ).get(workspaceId, op.tableName, pkValue) as
+                    | { clock: number; hlc: string; op_id: string }
+                    | undefined;
+                if (tombstone && !incomingWinsRevision(incomingRev, tombstone)) {
+                    recordResult({
+                        opId, success: true, serverVersion, applied: false,
+                        ...conflictFields(currentWinnerNative(raw, workspaceId, op.tableName, pkValue), legacyPayload),
+                    });
+                    continue;
+                }
+                const existing = raw.prepare(
+                    `SELECT clock, hlc, op_id FROM ${materializedTable} WHERE id = ? AND workspace_id = ?`
+                ).get(pkValue, workspaceId) as { clock: number; hlc: string; op_id: string } | undefined;
+                let applied = false;
                 if (op.operation === 'put') {
-                    const existing = raw
-                        .prepare(
-                            `SELECT clock, hlc, op_id, deleted, ${boundedSyncPayload('data_json')} AS data_json FROM ${materializedTable} WHERE id = ? AND workspace_id = ?`
-                        )
-                        .get(pkValue, workspaceId) as
-                        | { clock: number; hlc: string; op_id: string; data_json: string; deleted: number }
-                        | undefined;
-                    const tombstone = !existing
-                        ? raw.prepare(
-                            `SELECT clock, hlc, op_id FROM tombstones
-                             WHERE workspace_id = ? AND table_name = ? AND pk = ?`
-                        ).get(workspaceId, op.tableName, pkValue) as
-                            | { clock: number; hlc: string; op_id: string }
-                            | undefined
-                        : undefined;
-                    let applied = false;
-                    let winnerPayload: unknown = op.payload;
-
                     if (!existing) {
-                        if (tombstone && !incomingWinsRevision(incomingRev, tombstone)) {
-                            winnerPayload = undefined;
-                        } else {
-                            raw.prepare(
-                                `INSERT INTO ${materializedTable} (id, workspace_id, data_json, clock, hlc, device_id, op_id, deleted, created_at, updated_at)
-                                 VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
-                            ).run(
-                                pkValue,
-                                workspaceId,
-                                payloadJson ?? '{}',
-                                op.stamp.clock,
-                                op.stamp.hlc,
-                                op.stamp.deviceId,
-                                opId,
-                                now,
-                                now
-                            );
-                            applied = true;
-                        }
+                        raw.prepare(
+                            `INSERT INTO ${materializedTable} (id, workspace_id, data_json, clock, hlc, device_id, op_id, deleted, created_at, updated_at)
+                             VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
+                        ).run(
+                            pkValue,
+                            workspaceId,
+                            payloadJson ?? '{}',
+                            op.stamp.clock,
+                            op.stamp.hlc,
+                            op.stamp.deviceId,
+                            opId,
+                            now,
+                            now
+                        );
+                        applied = true;
                     } else if (incomingWinsRevision(incomingRev, existing)) {
                         raw.prepare(
                             `UPDATE ${materializedTable}
@@ -2324,48 +2523,16 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                             workspaceId
                         );
                         applied = true;
-                    } else {
-                        winnerPayload = existing.deleted ? undefined : JSON.parse(existing.data_json);
                     }
-
-                    const emission = resolveHookEmission({
-                        op,
-                        workspaceId,
-                        now,
-                        userId,
-                        wasExisting: Boolean(existing),
-                        applied,
-                    });
-                    if (emission) {
-                        hookEmissions.push(emission);
-                    }
-                    uniqueResults.push({
-                        opId,
-                        success: true,
-                        serverVersion,
-                        applied,
-                        ...(applied ? {} : {
-                            payload: winnerPayload,
-                            winner: currentWinnerNative(raw, workspaceId, op.tableName, pkValue),
-                        }),
-                    });
                 } else if (op.operation === 'delete') {
-                    const existing = raw
-                        .prepare(
-                            `SELECT clock, hlc, op_id, deleted, ${boundedSyncPayload('data_json')} AS data_json FROM ${materializedTable} WHERE id = ? AND workspace_id = ?`
-                        )
-                        .get(pkValue, workspaceId) as
-                        | { clock: number; hlc: string; op_id: string; data_json: string; deleted: number }
-                        | undefined;
-                    let applied = false;
-
                     if (!existing) {
                         raw.prepare(
                             `INSERT INTO ${materializedTable} (id, workspace_id, data_json, clock, hlc, device_id, op_id, deleted, created_at, updated_at)
-                             VALUES (?, ?, '{}', ?, ?, ?, ?, 1, ?, ?)`
+                             VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
                         ).run(
                             pkValue,
                             workspaceId,
+                            op.tableName === 'file_meta' ? FILE_DELETE_PLACEHOLDER : '{}',
                             op.stamp.clock,
                             op.stamp.hlc,
                             op.stamp.deviceId,
@@ -2391,11 +2558,12 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                         applied = true;
                     }
 
-                    raw.prepare(
+                    if (applied) raw.prepare(
                         `INSERT INTO tombstones (id, workspace_id, table_name, pk, deleted_at, clock, hlc, op_id, server_version, created_at)
                          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                          ON CONFLICT(workspace_id, table_name, pk) DO UPDATE SET
                            deleted_at = excluded.deleted_at,
+                           created_at = excluded.created_at,
                            clock = excluded.clock,
                            hlc = excluded.hlc,
                            op_id = excluded.op_id,
@@ -2414,30 +2582,16 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                         now
                     );
 
-                    const emission = resolveHookEmission({
-                        op,
-                        workspaceId,
-                        now,
-                        userId,
-                        wasExisting: Boolean(existing),
-                        applied,
-                    });
-                    if (emission) {
-                        hookEmissions.push(emission);
-                    }
-                    uniqueResults.push({
-                        opId,
-                        success: true,
-                        serverVersion,
-                        applied,
-                        ...(applied || !existing
-                            ? {}
-                            : { payload: existing.deleted ? undefined : JSON.parse(existing.data_json) }),
-                        ...(applied ? {} : {
-                            winner: currentWinnerNative(raw, workspaceId, op.tableName, pkValue),
-                        }),
-                    });
                 }
+
+                const emission = resolveHookEmission({
+                    op, workspaceId, now, userId, wasExisting: Boolean(existing), applied,
+                });
+                if (emission) hookEmissions.push(emission);
+                recordResult({
+                    opId, success: true, serverVersion, applied,
+                    ...(applied ? {} : conflictFields(currentWinnerNative(raw, workspaceId, op.tableName, pkValue), legacyPayload)),
+                });
             }
             if (repair) {
                 if (!uniqueResults[0]?.success || uniqueResults[0]?.applied === false) throw new Error('Repair did not win');
@@ -2447,7 +2601,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         });
 
         // Run with IMMEDIATE to prevent concurrent version allocation races
-        runTx.immediate();
+        await withNativeConnection(() => runTx.immediate());
         // Opt-in, and only after the commit: the watcher re-reads the version and
         // incarnation itself, so a missed wake just leaves the normal poll.
         if (advancedVersion && process.env.OR3_SQLITE_WAKE_RESEARCH === '1') this.versionWatchers.get(workspaceId)?.wake?.();
@@ -2478,60 +2632,68 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         const historyIncarnation = await this.checkHistory(event, input, true);
         const fetchLimit = resolvePullLimit(limit);
 
-        const minLog = await db
-            .selectFrom('change_log')
-            .select('server_version')
-            .where('workspace_id', '=', scope.workspaceId)
-            .orderBy('server_version', 'asc')
-            .limit(1)
-            .executeTakeFirst();
-        const counter = await db
-            .selectFrom('server_version_counter')
-            .select('value')
-            .where('workspace_id', '=', scope.workspaceId)
-            .executeTakeFirst();
-        if (!Number.isSafeInteger(counter?.value ?? 0) || (counter?.value ?? 0) < 0 ||
-            minLog && (!Number.isSafeInteger(minLog.server_version) || minLog.server_version <= 0)) throw new Error('Untrustworthy sync retention version');
-        const retention = computePullRetention({
-            cursor,
-            oldestLogVersion: minLog?.server_version ?? null,
-            highWatermark: counter?.value ?? 0,
+        // A single SQLite statement gives native WAL readers and D1 the same
+        // snapshot of the floor, counter, physical prefix and selected bodies.
+        // The lookahead is size-only. Don't transfer over-budget bodies to JS.
+        const { rows: window } = await sql<PullWindowRow>`
+            WITH sizes AS (
+                SELECT rowid AS rid, server_version AS version,
+                    coalesce(length(cast(payload_json AS blob)), 0) AS payload_bytes,
+                    ${sql.raw(PULL_METADATA_BYTES)} AS metadata_bytes
+                FROM change_log
+                WHERE workspace_id = ${scope.workspaceId} AND server_version > ${cursor}
+                ORDER BY server_version, rowid LIMIT ${fetchLimit + 1}
+            ), costed AS (
+                SELECT *, row_number() OVER ordered AS position,
+                    sum(CASE WHEN payload_bytes > ${MAX_SYNC_PAYLOAD_BYTES} THEN 1024 ELSE payload_bytes END
+                        + min(metadata_bytes, ${SYNC_METADATA_BYTES})) OVER ordered AS bytes
+                FROM sizes WINDOW ordered AS (ORDER BY version, rid ROWS UNBOUNDED PRECEDING)
+            ), bounds AS (
+                SELECT (SELECT min(server_version) FROM change_log WHERE workspace_id = ${scope.workspaceId}) AS oldest,
+                    coalesce((SELECT value FROM server_version_counter WHERE workspace_id = ${scope.workspaceId}), 0) AS head,
+                    (SELECT incarnation FROM sync_history WHERE id = 1) AS incarnation
+            )
+            SELECT bounds.*, costed.version, costed.payload_bytes, costed.metadata_bytes, server_version,
+                ${sql.raw(['id','table_name','pk','op'].map(column => `${boundedSyncMetadata(column)} AS ${column}`).join(','))},
+                ${sql.raw(['clock','hlc','device_id','op_id'].map(column => `${boundedSyncMetadata(column, 'costed.metadata_bytes')} AS ${column}`).join(','))},
+                ${sql.raw(boundedSyncPayload('payload_json'))} AS payload_json,
+                hex(cast(${sql.raw(boundedSyncMetadata('pk'))} AS blob)) AS pk_hex,
+                hex(cast(${sql.raw(boundedSyncMetadata('table_name'))} AS blob)) AS table_hex,
+                CASE WHEN table_name = 'notifications' THEN ${sql.raw(notificationOwnerSql('payload_json'))} END AS notification_owner
+            FROM bounds LEFT JOIN costed ON 1
+            LEFT JOIN change_log ON change_log.rowid = costed.rid AND costed.position <= ${fetchLimit}
+                AND (costed.position = 1 OR costed.bytes <= ${MAX_SYNC_PAGE_BYTES})
+            ORDER BY costed.position
+        `.execute(db);
+        const { head, oldest, incarnation } = window[0]!;
+        if (!validHistoryIncarnation(incarnation)) throw new Error('Invalid sync history singleton');
+        if (incarnation !== historyIncarnation) historyChanged(incarnation);
+        if (!Number.isSafeInteger(head) || head < 0 ||
+            oldest !== null && (!Number.isSafeInteger(oldest) || oldest <= 0 || oldest > head)) {
+            throw new Error('Untrustworthy sync retention version');
+        }
+        const retention = computePullRetention({ cursor, oldestLogVersion: oldest, highWatermark: head });
+        const rebuild = () => ({
+            historyIncarnation, changes: [], unavailable: [], nextCursor: cursor,
+            hasMore: false, ...retention, requiresSnapshot: true,
         });
-        if (input.historyIncarnation !== historyIncarnation || retention.requiresSnapshot || cursor > (counter?.value ?? 0)) {
-            return { historyIncarnation, changes: [], unavailable: [], nextCursor: cursor, hasMore: false, ...retention, requiresSnapshot: true };
+        if (input.historyIncarnation !== historyIncarnation || retention.requiresSnapshot || cursor > head) {
+            return rebuild();
         }
 
-        let query = db
-            .selectFrom('change_log')
-            .where('workspace_id', '=', scope.workspaceId)
-            .where('server_version', '>', cursor)
-            .orderBy('server_version', 'asc');
-
-        if (tables?.length) {
-            query = query.where('table_name', 'in', tables);
-        }
-
-        const sizes = await query.select(['server_version',sql<number>`coalesce(length(cast(payload_json as blob)), 0)`.as('payload_bytes'),sql<number>`${sql.raw(PULL_METADATA_BYTES)}`.as('metadata_bytes')])
-            .limit(fetchLimit + 1).execute();
-        // Validate the lookahead too: a duplicate at the boundary would otherwise
-        // disappear behind nextCursor on the following request.
+        // Check the unfiltered physical prefix (including lookahead). A hole
+        // here cannot be explained by private rows or the requested tables.
+        const sizes = window.filter(row => row.version !== null);
         let previousVersion = cursor;
-        for (const row of sizes) {
-            if (!Number.isSafeInteger(row.server_version) || row.server_version <= previousVersion || row.server_version > (counter?.value ?? 0)) {
+        for (const { version } of sizes) {
+            if (version === null || !Number.isSafeInteger(version) || version <= previousVersion || version > head) {
                 throw new Error('Untrustworthy sync server version');
             }
-            previousVersion = row.server_version;
+            if (version !== previousVersion + 1) return rebuild();
+            previousVersion = version;
         }
-        const selected = boundedPayloadRowCount(sizes, fetchLimit);
-        const rows = selected ? await query.select(['server_version',sql<number>`${sql.raw(boundedSyncMetadata('clock',PULL_METADATA_BYTES))}`.as('clock'),
-            ...['id','table_name','pk','op'].map(column => sql<string>`${sql.raw(boundedSyncMetadata(column))}`.as(column as 'id' | 'table_name' | 'pk' | 'op')),
-            ...['hlc','device_id','op_id'].map(column => sql<string>`${sql.raw(boundedSyncMetadata(column,PULL_METADATA_BYTES))}`.as(column as 'hlc' | 'device_id' | 'op_id')),
-            sql<number>`${sql.raw(PULL_METADATA_BYTES)}`.as('metadata_bytes'),
-            sql<string | null>`${sql.raw(boundedSyncPayload('payload_json'))}`.as('payload_json'),
-            sql<number>`coalesce(length(cast(payload_json AS blob)),0)`.as('payload_bytes'),
-            sql<string>`${sql.raw(`hex(cast(${boundedSyncMetadata('pk')} AS blob))`)}`.as('pk_hex'), sql<string>`${sql.raw(`hex(cast(${boundedSyncMetadata('table_name')} AS blob))`)}`.as('table_hex'),
-            sql<string | null>`${sql.raw(`CASE WHEN table_name = 'notifications' THEN ${notificationOwnerSql('payload_json')} END`)}`.as('notification_owner'),
-        ]).limit(selected).execute() : [];
+        if (sizes.length <= fetchLimit && previousVersion !== head) return rebuild();
+        const rows = sizes.slice(0, boundedPayloadRowCount(sizes, fetchLimit));
 
         const changes: SyncChange[] = [];
         const unavailable: NonNullable<PullResponse['unavailable']> = [];
@@ -2539,10 +2701,15 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         let itemBytes = 0;
         let nextCursor = cursor;
         for (const row of rows) {
-            if (!Number.isSafeInteger(row.server_version) || row.server_version <= nextCursor || row.server_version > (counter?.value ?? 0)) {
+            if (!Number.isSafeInteger(row.server_version) || row.server_version !== nextCursor + 1 || row.server_version !== row.version) {
                 throw new Error('Untrustworthy sync server version');
             }
             assertCoverageKey(row.table_name, row.pk, row.pk_hex, row.table_hex);
+            if (tables?.length && !tables.includes(row.table_name)) {
+                scanned++;
+                nextCursor = row.server_version;
+                continue;
+            }
             if (row.op !== 'put' && row.op !== 'delete') throw new Error('Untrustworthy sync operation kind');
             const visible = row.table_name !== 'notifications' || !!row.notification_owner && row.notification_owner === resolveSessionUserId(event);
             let change: SyncChange | undefined;
@@ -2709,6 +2876,9 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
             const expiresAt = now + SNAPSHOT_TTL_SECONDS;
 
             const capture = raw.transaction((): SnapshotHeaderRow => {
+                const history = raw.prepare('SELECT incarnation FROM sync_history WHERE id=1').get() as {incarnation: string} | undefined;
+                if (!validHistoryIncarnation(history?.incarnation)) throw new Error('Invalid sync history singleton');
+                if (history.incarnation !== historyIncarnation) historyChanged(history.incarnation);
                 // Opportunistic bounded-lifetime cleanup. Cascading deletion removes
                 // immutable item rows for abandoned or completed snapshots.
                 raw.prepare('DELETE FROM sync_snapshots WHERE expires_at <= ?').run(now);
@@ -2744,104 +2914,9 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                     raw.prepare(evidence.sql).run(...evidence.parameters ?? []);
                 }
                 totalRecords = retainedFiles ? undefined : 0;
-                for (const tableName of tables) {
-                    const materializedTable = SYNCED_TABLE_MAP[tableName];
-                    if (!materializedTable) {
-                        throw new Error(`Missing materialized table for ${tableName}`);
-                    }
-
-                    const liveOwner = snapshotNotificationOwnerClause(
-                        tableName,
-                        'data_json',
-                        snapshotUserId
-                    );
-                    totalRecords = addSnapshotRecords(totalRecords, raw.prepare(`
-                        INSERT INTO sync_snapshot_items (
-                            snapshot_id, table_name, pk, kind, payload_json,
-                            clock, hlc, op_id, server_deleted_at
-                        )
-                        SELECT
-                            ?, ?, id, 'row', data_json,
-                            clock,
-                            CASE WHEN hlc <> '' THEN hlc ELSE 'legacy:0' END,
-                            CASE
-                                WHEN op_id <> '' THEN op_id
-                                ELSE 'legacy:${tableName}:' || id || ':' || clock || ':' || hlc
-                            END,
-                            NULL
-                        FROM "${materializedTable}"
-                        WHERE workspace_id = ? AND deleted = 0${liveOwner.sql}
-                    `).run(snapshotId, tableName, workspaceId, ...liveOwner.params).changes);
-
-                    // A deleted materialized row is the canonical winner. Use its
-                    // revision and the server-authored tombstone timestamp.
-                    const deletedOwner = snapshotNotificationOwnerClause(
-                        tableName,
-                        'materialized.data_json',
-                        snapshotUserId
-                    );
-                    totalRecords = addSnapshotRecords(totalRecords, raw.prepare(`
-                        INSERT INTO sync_snapshot_items (
-                            snapshot_id, table_name, pk, kind, payload_json,
-                            clock, hlc, op_id, server_deleted_at, source_payload_json
-                        )
-                        SELECT
-                            ?, ?, materialized.id, '${retainedFiles && tableName === 'file_meta' ? 'row' : 'tombstone'}',
-                            ${retainedFiles && tableName === 'file_meta' ? "CASE WHEN length(cast(materialized.data_json AS blob)) <= 262144 AND json_valid(materialized.data_json) THEN json_set(materialized.data_json, '$.deleted', json('true'), '$.clock', materialized.clock, '$.hlc', materialized.hlc, '$.op_id', materialized.op_id, '$.updated_at', materialized.updated_at) ELSE materialized.data_json END" : 'NULL'},
-                            materialized.clock,
-                            CASE
-                                WHEN materialized.hlc <> '' THEN materialized.hlc
-                                ELSE 'legacy:0'
-                            END,
-                            CASE
-                                WHEN materialized.op_id <> '' THEN materialized.op_id
-                                ELSE 'legacy:tombstone:${tableName}:' || materialized.id || ':' || materialized.clock
-                            END,
-                            MAX(0, COALESCE(
-                                (
-                                    SELECT tombstone.deleted_at
-                                    FROM tombstones AS tombstone
-                                    WHERE tombstone.workspace_id = materialized.workspace_id
-                                      AND tombstone.table_name = ?
-                                      AND tombstone.pk = materialized.id
-                                    LIMIT 1
-                                ),
-                                materialized.updated_at,
-                                materialized.created_at,
-                                0
-                            )),
-                            ${retainedFiles && tableName === 'file_meta' ? 'materialized.data_json' : 'NULL'}
-                        FROM "${materializedTable}" AS materialized
-                        WHERE materialized.workspace_id = ? AND materialized.deleted <> 0${deletedOwner.sql}
-                    `).run(snapshotId, tableName, tableName, workspaceId, ...deletedOwner.params).changes);
-
-                    const orphanFilter = tableName === 'notifications'
-                        ? ' AND 1 = 0'
-                        : '';
-                    totalRecords = addSnapshotRecords(totalRecords, raw.prepare(`
-                        INSERT INTO sync_snapshot_items (
-                            snapshot_id, table_name, pk, kind, payload_json,
-                            clock, hlc, op_id, server_deleted_at
-                        )
-                        SELECT
-                            ?, ?, tombstone.pk, 'tombstone', NULL,
-                            tombstone.clock,
-                            CASE WHEN tombstone.hlc <> '' THEN tombstone.hlc ELSE 'legacy:0' END,
-                            CASE
-                                WHEN tombstone.op_id <> '' THEN tombstone.op_id
-                                ELSE 'legacy:tombstone:${tableName}:' || tombstone.pk || ':' || tombstone.clock
-                            END,
-                            MAX(0, tombstone.deleted_at)
-                        FROM tombstones AS tombstone
-                        WHERE tombstone.workspace_id = ?
-                          AND tombstone.table_name = ?
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM "${materializedTable}" AS materialized
-                              WHERE materialized.workspace_id = tombstone.workspace_id
-                                AND materialized.id = tombstone.pk
-                          )${orphanFilter}
-                    `).run(snapshotId, tableName, workspaceId, tableName).changes);
+                for (const statement of snapshotCaptureStatements(tables, snapshotId, workspaceId, snapshotUserId, retainedFiles)) {
+                    const result = raw.prepare(statement.sql).run(...statement.parameters ?? []);
+                    totalRecords = addSnapshotRecords(totalRecords, result.changes);
                 }
 
                 return {
@@ -2855,7 +2930,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
 
             // BEGIN IMMEDIATE binds the materialized copy and counter read to one
             // consistency point while preventing a concurrent push from slipping in.
-            header = capture.immediate();
+            header = await withNativeConnection(() => capture.immediate());
         }
 
         const selection = snapshotPageSelection(header.id, after);
@@ -2866,9 +2941,16 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
             ${boundedSyncPayload('payload_json')} AS payload_json, length(cast(payload_json AS blob)) AS payload_bytes,
             ${SNAPSHOT_METADATA_BYTES} AS metadata_bytes,
             hex(cast(${boundedSyncMetadata('pk')} AS blob)) AS pk_hex, hex(cast(${boundedSyncMetadata('table_name')} AS blob)) AS table_hex,
-            CASE WHEN table_name = 'notifications' AND kind = 'row' THEN ${notificationOwnerSql('payload_json')} END AS notification_owner,
+            CASE WHEN table_name = 'notifications' AND kind = 'row' THEN ${notificationOwnerSql('coalesce(source_payload_json,payload_json)')} END AS notification_owner,
             ${boundedSyncMetadata('clock',SNAPSHOT_METADATA_BYTES)} AS clock, ${boundedSyncMetadata('hlc',SNAPSHOT_METADATA_BYTES)} AS hlc, ${boundedSyncMetadata('op_id',SNAPSHOT_METADATA_BYTES)} AS op_id, ${boundedSyncMetadata('server_deleted_at',SNAPSHOT_METADATA_BYTES)} AS server_deleted_at ${selection.clause}`)
             .all(...selection.parameters, selected) as SnapshotItemRow[] : [];
+        // Another WAL writer can evict the immutable capture while this page
+        // is being read. Never return an empty final page for a vanished copy.
+        const retained = raw.prepare('SELECT expires_at FROM sync_snapshots WHERE id = ?')
+            .get(header.id) as { expires_at: number } | undefined;
+        if (!retained || retained.expires_at <= nowEpoch()) {
+            throw createError({ statusCode: 410, statusMessage: 'Snapshot expired or unavailable' });
+        }
         return buildSnapshotPage(header, rows, pageSize, sizes.length, historyIncarnation, after, snapshotUserId, totalRecords);
     }
 
@@ -2929,7 +3011,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                    updated_at = excluded.updated_at`
             ).run(uid(), input.scope.workspaceId, deviceId, ownerUserId, input.version, now);
         });
-        update.immediate();
+        await withNativeConnection(() => update.immediate());
     }
 
     async gcTombstones(
@@ -2977,7 +3059,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
             return;
         }
         const raw = getRawDb();
-        raw.transaction(() => {
+        await withNativeConnection(() => raw.transaction(() => {
             // A cursor that has not checked in for the entire retention window
             // is no longer a retention blocker. Its client will take the
             // snapshot-v1 bootstrap path before applying new history.
@@ -3000,7 +3082,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                      WHERE workspace_id = ? AND created_at < ? AND server_version <= ?`
                 ).run(input.scope.workspaceId, cutoff, cursor.min_version);
             }
-        })();
+        })());
     }
 
     async gcChangeLog(
@@ -3034,10 +3116,10 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
             return;
         }
         const raw = getRawDb();
-        raw.transaction(() => {
+        await withNativeConnection(() => raw.transaction(() => {
             raw.prepare('DELETE FROM device_cursors WHERE workspace_id = ? AND updated_at < ?').run(workspaceId, cutoff);
             raw.prepare(deletePrefix).run(workspaceId, workspaceId, cutoff, workspaceId);
-        }).immediate();
+        }).immediate());
     }
 
     private async reserveUploadIntentInD1(
@@ -3145,6 +3227,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
             const expiresAt = now + SNAPSHOT_TTL_SECONDS;
             const tablesJson = JSON.stringify(tables);
             const statements: D1SqlStatement[] = [
+                historyAssertion(historyIncarnation),
                 {
                     sql: 'DELETE FROM sync_snapshots WHERE expires_at <= ?',
                     parameters: [now],
@@ -3175,110 +3258,11 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
             ];
             if (tables.includes('notifications')) statements.push(unknownNotificationEvidence(workspaceId));
             const materializationStart = statements.length;
-            for (const tableName of tables) {
-                const materializedTable = SYNCED_TABLE_MAP[tableName];
-                if (!materializedTable) {
-                    throw new Error(`Missing materialized table for ${tableName}`);
-                }
-                const liveOwner = snapshotNotificationOwnerClause(
-                    tableName,
-                    'data_json',
-                    snapshotUserId
-                );
-                const deletedOwner = snapshotNotificationOwnerClause(
-                    tableName,
-                    'materialized.data_json',
-                    snapshotUserId
-                );
-                const orphanFilter = tableName === 'notifications' ? ' AND 1 = 0' : '';
-                statements.push(
-                    {
-                        sql: `INSERT INTO sync_snapshot_items (
-                            snapshot_id, table_name, pk, kind, payload_json,
-                            clock, hlc, op_id, server_deleted_at
-                        )
-                        SELECT
-                            ?, ?, id, 'row', data_json,
-                            clock,
-                            CASE WHEN hlc <> '' THEN hlc ELSE 'legacy:0' END,
-                            CASE
-                                WHEN op_id <> '' THEN op_id
-                                ELSE 'legacy:${tableName}:' || id || ':' || clock || ':' || hlc
-                            END,
-                            NULL
-                        FROM "${materializedTable}"
-                        WHERE workspace_id = ? AND deleted = 0${liveOwner.sql}`,
-                        parameters: [snapshotId, tableName, workspaceId, ...liveOwner.params],
-                    },
-                    {
-                        sql: `INSERT INTO sync_snapshot_items (
-                            snapshot_id, table_name, pk, kind, payload_json,
-                            clock, hlc, op_id, server_deleted_at, source_payload_json
-                        )
-                        SELECT
-                            ?, ?, materialized.id, '${retainedFiles && tableName === 'file_meta' ? 'row' : 'tombstone'}',
-                            ${retainedFiles && tableName === 'file_meta' ? "CASE WHEN length(cast(materialized.data_json AS blob)) <= 262144 AND json_valid(materialized.data_json) THEN json_set(materialized.data_json, '$.deleted', json('true'), '$.clock', materialized.clock, '$.hlc', materialized.hlc, '$.op_id', materialized.op_id, '$.updated_at', materialized.updated_at) ELSE materialized.data_json END" : 'NULL'},
-                            materialized.clock,
-                            CASE
-                                WHEN materialized.hlc <> '' THEN materialized.hlc
-                                ELSE 'legacy:0'
-                            END,
-                            CASE
-                                WHEN materialized.op_id <> '' THEN materialized.op_id
-                                ELSE 'legacy:tombstone:${tableName}:' || materialized.id || ':' || materialized.clock
-                            END,
-                            MAX(0, COALESCE(
-                                (
-                                    SELECT tombstone.deleted_at
-                                    FROM tombstones AS tombstone
-                                    WHERE tombstone.workspace_id = materialized.workspace_id
-                                      AND tombstone.table_name = ?
-                                      AND tombstone.pk = materialized.id
-                                    LIMIT 1
-                                ),
-                                materialized.updated_at,
-                                materialized.created_at,
-                                0
-                            )),
-                            ${retainedFiles && tableName === 'file_meta' ? 'materialized.data_json' : 'NULL'}
-                        FROM "${materializedTable}" AS materialized
-                        WHERE materialized.workspace_id = ? AND materialized.deleted <> 0${deletedOwner.sql}`,
-                        parameters: [
-                            snapshotId,
-                            tableName,
-                            tableName,
-                            workspaceId,
-                            ...deletedOwner.params,
-                        ],
-                    },
-                    {
-                        sql: `INSERT INTO sync_snapshot_items (
-                            snapshot_id, table_name, pk, kind, payload_json,
-                            clock, hlc, op_id, server_deleted_at
-                        )
-                        SELECT
-                            ?, ?, tombstone.pk, 'tombstone', NULL,
-                            tombstone.clock,
-                            CASE WHEN tombstone.hlc <> '' THEN tombstone.hlc ELSE 'legacy:0' END,
-                            CASE
-                                WHEN tombstone.op_id <> '' THEN tombstone.op_id
-                                ELSE 'legacy:tombstone:${tableName}:' || tombstone.pk || ':' || tombstone.clock
-                            END,
-                            MAX(0, tombstone.deleted_at)
-                        FROM tombstones AS tombstone
-                        WHERE tombstone.workspace_id = ?
-                          AND tombstone.table_name = ?
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM "${materializedTable}" AS materialized
-                              WHERE materialized.workspace_id = tombstone.workspace_id
-                                AND materialized.id = tombstone.pk
-                          )${orphanFilter}`,
-                        parameters: [snapshotId, tableName, workspaceId, tableName],
-                    }
-                );
-            }
-            const results = await d1Batch(statements);
+            statements.push(...snapshotCaptureStatements(tables, snapshotId, workspaceId, snapshotUserId, retainedFiles));
+            const results = await d1Batch(statements).catch(async error => {
+                if (String(error).includes('OR3_SYNC_HISTORY_CHANGED')) historyChanged(await readHistoryIncarnation());
+                throw error;
+            });
             if (!retainedFiles && results.length === statements.length) {
                 totalRecords = 0;
                 for (const result of results.slice(materializationStart)) {
@@ -3305,7 +3289,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
             ${boundedSyncPayload('payload_json')} AS payload_json, length(cast(payload_json AS blob)) AS payload_bytes,
             ${SNAPSHOT_METADATA_BYTES} AS metadata_bytes,
             hex(cast(${boundedSyncMetadata('pk')} AS blob)) AS pk_hex, hex(cast(${boundedSyncMetadata('table_name')} AS blob)) AS table_hex,
-            CASE WHEN table_name = 'notifications' AND kind = 'row' THEN ${notificationOwnerSql('payload_json')} END AS notification_owner,
+            CASE WHEN table_name = 'notifications' AND kind = 'row' THEN ${notificationOwnerSql('coalesce(source_payload_json,payload_json)')} END AS notification_owner,
             ${boundedSyncMetadata('clock',SNAPSHOT_METADATA_BYTES)} AS clock, ${boundedSyncMetadata('hlc',SNAPSHOT_METADATA_BYTES)} AS hlc, ${boundedSyncMetadata('op_id',SNAPSHOT_METADATA_BYTES)} AS op_id, ${boundedSyncMetadata('server_deleted_at',SNAPSHOT_METADATA_BYTES)} AS server_deleted_at ${selection.clause}`,
             ...selection.parameters, selected
         ) : [];
@@ -3372,6 +3356,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
     }
 
     private async pushInD1(input: {
+        legacyPayload: boolean;
         event: H3Event;
         workspaceId: string;
         uniqueOps: PendingOp[];
@@ -3384,6 +3369,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         repair?: RepairGuard;
     }): Promise<PushResult> {
         const { workspaceId, uniqueOps, resultSlots, indicesByOpId, userId, historyIncarnation } = input;
+        const estimate = pushBudget(indicesByOpId);
         const originalOps = new Map(uniqueOps.map(op => [op.stamp.opId,{...op}]));
         const existingOps = new Map<string, StoredReceipt & {fingerprint:string}>();
         const rejected = new Set<string>();
@@ -3396,7 +3382,15 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                     if (receipt.workspace_id !== workspaceId) continue;
                 }
                 if (receipt && existingOps.get(op.stamp.opId)!.fingerprint !== operationFingerprint(op)) continue;
-                if (!input.repair && !await currentWinnerD1(workspaceId,op.tableName,op.pk,userId) && receipt && op.tableName !== 'notifications') throw new StoredRecordUnavailable(storedReceiptSource(receipt),'stored_winner_missing');
+                if (input.repair) continue;
+                const winner = await currentWinnerD1(workspaceId,op.tableName,op.pk,userId);
+                if (!winner && receipt && op.tableName !== 'notifications') throw new StoredRecordUnavailable(storedReceiptSource(receipt),'stored_winner_missing');
+                if (winner && (receipt ? winner.revision.opId !== op.stamp.opId : !incomingWinsRevision(op.stamp, winner.revision))) {
+                    if (!estimate({ opId: op.stamp.opId, success: true, applied: false,
+                        serverVersion: Number.MAX_SAFE_INTEGER, ...conflictFields(winner, input.legacyPayload && !receipt) })) {
+                        splitPushBatch();
+                    }
+                }
             } catch (error) {
                 if (!(error instanceof StoredRecordUnavailable)) throw error;
                 if (error.revision && op.tableName !== 'notifications' && incomingWinsRevision(op.stamp,error.revision)) {
@@ -3498,35 +3492,6 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
             }
         }
 
-        const skipMaterialize = new Set<string>();
-        for (const op of newOps) {
-            if (op.operation !== 'put') continue;
-            const materializedTable = SYNCED_TABLE_MAP[op.tableName];
-            if (!materializedTable) continue;
-            const materializedKey = `${materializedTable}\u0000${op.pk}`;
-            if (existingMaterializedKeys.has(materializedKey)) continue;
-            const [tombstone] = await d1All<{ clock: number; hlc: string; op_id: string }>(
-                `SELECT clock, hlc, op_id FROM tombstones
-                 WHERE workspace_id = ? AND table_name = ? AND pk = ?`,
-                workspaceId,
-                op.tableName,
-                op.pk
-            );
-            if (
-                tombstone &&
-                !incomingWinsRevision(
-                    {
-                        clock: op.stamp.clock,
-                        hlc: op.stamp.hlc,
-                        opId: op.stamp.opId,
-                    },
-                    tombstone
-                )
-            ) {
-                skipMaterialize.add(op.stamp.opId);
-            }
-        }
-
         const now = nowEpoch();
         const statements: D1SqlStatement[] = [historyAssertion(historyIncarnation)];
         if (input.repair) statements.push(repairAssertion(input.repair));
@@ -3607,7 +3572,15 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                 parameters: [workspaceId],
             });
 
-            if (skipMaterialize.has(op.stamp.opId)) continue;
+            // Compare inside the atomic batch, including earlier writes to the
+            // same key. A rejected notification has no admitted change_log row.
+            const admitted = `FROM change_log AS incoming WHERE incoming.op_id = ?
+                AND NOT EXISTS (
+                    SELECT 1 FROM tombstones AS prior
+                    WHERE prior.workspace_id = incoming.workspace_id
+                        AND prior.table_name = incoming.table_name AND prior.pk = incoming.pk
+                        AND NOT ${lwwExcludedWins('prior').replaceAll('excluded.', 'incoming.')}
+                )`;
 
             materializedStatementIndex.set(op.stamp.opId, statements.length);
             if (op.operation === 'put') {
@@ -3615,7 +3588,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                     sql: `INSERT INTO "${materializedTable}" (
                         id, workspace_id, data_json, clock, hlc, device_id,
                         op_id, deleted, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                    ) SELECT ?, ?, ?, ?, ?, ?, ?, 0, ?, ? ${admitted}
                     ON CONFLICT(workspace_id, id) DO UPDATE SET
                         data_json = excluded.data_json,
                         clock = excluded.clock,
@@ -3636,6 +3609,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                         op.stamp.opId,
                         now,
                         now,
+                        op.stamp.opId,
                     ],
                 });
             } else {
@@ -3643,7 +3617,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                     sql: `INSERT INTO "${materializedTable}" (
                         id, workspace_id, data_json, clock, hlc, device_id,
                         op_id, deleted, created_at, updated_at
-                    ) VALUES (?, ?, '{}', ?, ?, ?, ?, 1, ?, ?)
+                    ) SELECT ?, ?, ?, ?, ?, ?, ?, 1, ?, ? ${admitted}
                     ON CONFLICT(workspace_id, id) DO UPDATE SET
                         clock = excluded.clock,
                         hlc = excluded.hlc,
@@ -3651,18 +3625,18 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                         op_id = excluded.op_id,
                         deleted = 1,
                         updated_at = excluded.updated_at
-                    WHERE ${lwwExcludedWins(`"${materializedTable}"`)}
-                    ${op.tableName === 'notifications' ? 'AND EXISTS (SELECT 1 FROM change_log WHERE op_id=?)' : ''}`,
+                    WHERE ${lwwExcludedWins(`"${materializedTable}"`)}`,
                     parameters: [
                         op.pk,
                         workspaceId,
+                        op.tableName === 'file_meta' ? FILE_DELETE_PLACEHOLDER : '{}',
                         op.stamp.clock,
                         op.stamp.hlc,
                         op.stamp.deviceId,
                         op.stamp.opId,
                         now,
                         now,
-                        ...(op.tableName === 'notifications' ? [op.stamp.opId] : []),
+                        op.stamp.opId,
                     ],
                 });
                 statements.push({
@@ -3673,9 +3647,10 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                         ?, ?, ?, ?, ?, ?, ?, ?,
                         (SELECT value FROM server_version_counter WHERE workspace_id = ?),
                         ?
-                    WHERE ${op.tableName === 'notifications' ? 'EXISTS (SELECT 1 FROM change_log WHERE op_id=?)' : '1'}
+                    WHERE changes() = 1
                     ON CONFLICT(workspace_id, table_name, pk) DO UPDATE SET
                         deleted_at = excluded.deleted_at,
+                        created_at = excluded.created_at,
                         clock = excluded.clock,
                         hlc = excluded.hlc,
                         op_id = excluded.op_id,
@@ -3692,7 +3667,6 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                         op.stamp.opId,
                         workspaceId,
                         now,
-                        ...(op.tableName === 'notifications' ? [op.stamp.opId] : []),
                     ],
                 });
             }
@@ -3735,6 +3709,18 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
             );
             finalServerVersion = counter?.value ?? 0;
         }
+        const checkBudget = pushBudget(indicesByOpId);
+        // The D1 batch has committed. A concurrent or same-batch winner can
+        // exceed the preflight estimate. Bound retained results, still emit
+        // committed hooks exactly once, then let the caller split and replay.
+        let split = resultSlots.some(result => result && !checkBudget(result, 1));
+        const recordResult = (result: PushResult['results'][number]) => {
+            if (split || !checkBudget(result)) {
+                split = true;
+                return;
+            }
+            for (const index of indicesByOpId.get(result.opId) ?? []) resultSlots[index] = result;
+        };
         const opIds = uniqueOps.filter(op => !rejected.has(op.stamp.opId)).map(op => op.stamp.opId);
         const resolvedOps = new Map<string, number>();
         for (let offset = 0; offset < opIds.length; offset += 500) {
@@ -3759,9 +3745,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                     );
                     if (owned && !owned.owner) throw new StoredRecordUnavailable(storedCanonicalSource(workspaceId,op.tableName,op.pk),'notification_owner_unavailable');
                     if (owned && owned.owner !== userId) {
-                        for (const index of indicesByOpId.get(op.stamp.opId) ?? []) {
-                            resultSlots[index] = { opId: op.stamp.opId, success: false, error: 'Forbidden: notification owner mismatch', errorCode: 'UNAUTHORIZED' };
-                        }
+                        recordResult({ opId: op.stamp.opId, success: false, error: 'Forbidden: notification owner mismatch', errorCode: 'UNAUTHORIZED' });
                         continue;
                     }
                 }
@@ -3777,32 +3761,23 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                         applied,
                         ...(applied ? {} : { winner }),
                     };
-                    for (const index of indicesByOpId.get(op.stamp.opId) ?? []) {
-                        resultSlots[index] = result;
-                    }
+                    recordResult(result);
                     continue;
                 }
                 const serverVersion = resolvedOps.get(op.stamp.opId);
                 if (serverVersion === undefined) {
                     throw new Error(`D1 failed to resolve sync operation ${op.stamp.opId}.`);
                 }
-                const skipApply = skipMaterialize.has(op.stamp.opId);
                 const materializedResult = batchResults[materializedStatementIndex.get(op.stamp.opId) ?? -1];
-                const applied = !skipApply && (materializedResult?.meta?.changes ?? 0) > 0;
-                const winnerPayload = winner?.kind === 'put' ? winner.payload : undefined;
+                const applied = (materializedResult?.meta?.changes ?? 0) > 0;
                 const result: PushResult['results'][number] = {
                     opId: op.stamp.opId,
                     success: true,
                     serverVersion,
                     applied,
-                    ...(applied ? {} : { payload: winnerPayload }),
-                    ...(applied ? {} : {
-                        winner,
-                    }),
+                    ...(applied ? {} : conflictFields(winner, input.legacyPayload)),
                 };
-                for (const index of indicesByOpId.get(op.stamp.opId) ?? []) {
-                    resultSlots[index] = result;
-                }
+                recordResult(result);
 
                 if (applied) {
                     const emission = resolveHookEmission({
@@ -3819,13 +3794,14 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
             } catch (error) {
                 if (!(error instanceof StoredRecordUnavailable)) throw error;
                 const result = await retainPushFailureD1(originalOps.get(op.stamp.opId)!,error,historyIncarnation,input.storedRecordCapability);
-                for (const index of indicesByOpId.get(op.stamp.opId) ?? []) resultSlots[index] = result;
+                recordResult(result);
             }
         }
 
         for (const emission of emissions) {
             await emitWebhookSystemHook(emission.hookName, emission.payload);
         }
+        if (split) splitPushBatch();
         return {
             results: resultSlots.filter(
                 (result): result is PushResult['results'][number] => Boolean(result)

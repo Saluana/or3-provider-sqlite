@@ -424,6 +424,9 @@ describe.each(['native', 'd1'])('%s matched sync contract', driver => {
         await raw.prepare("DELETE FROM change_log WHERE pk = 'duplicate'").run();
         await raw.prepare("UPDATE change_log SET server_version = 1.5").run();
         await expect(adapter.pull(event, { historyIncarnation: await readHistoryIncarnation(),scope,cursor:0,limit:100})).rejects.toThrow();
+        // A missing tail alone now requests a snapshot. Restore the matching
+        // head before independently exercising corrupt identity and evidence.
+        await raw.prepare("UPDATE server_version_counter SET value = 1").run();
         await raw.prepare("UPDATE change_log SET server_version = 1, pk = ''").run();
         await expect(adapter.pull(event, { historyIncarnation: await readHistoryIncarnation(),scope,cursor:0,limit:100})).rejects.toThrow('identity');
         await raw.prepare("UPDATE change_log SET pk = 'bad', payload_json = '{bad'").run();

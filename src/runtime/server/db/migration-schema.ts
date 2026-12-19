@@ -1,4 +1,5 @@
 import { sql, type Kysely } from 'kysely';
+import { SqliteIntegrityError } from './kysely';
 
 /** Resume nontransactional SQLite/D1 DDL without trusting an unrelated schema. */
 export async function ensureMigrationSchema(
@@ -15,13 +16,13 @@ export async function ensureMigrationSchema(
     if (existing.length) {
         const current = existing[0];
         if (existing.length !== 1 || !current || current.type !== kind?.toLowerCase()) {
-            throw new Error(`Incompatible migration schema: ${name}`);
+            throw new SqliteIntegrityError(`Incompatible migration schema: ${name}`);
         }
         if (current.sql?.trim() === statement.trim()) return;
         // Only replace the exact preceding guard. A restart after DROP resumes
         // at CREATE; a restart after CREATE recognizes the final definition.
         if (kind !== 'TRIGGER' || !previousTrigger || current.sql?.trim() !== previousTrigger.trim()) {
-            throw new Error(`Incompatible migration schema: ${name}`);
+            throw new SqliteIntegrityError(`Incompatible migration schema: ${name}`);
         }
         await sql.raw(`DROP TRIGGER ${name}`).execute(db);
     }
@@ -35,12 +36,12 @@ export async function ensureMigrationTextColumn(
     const columns = (await sql<{ name: string; type: string; notnull: number; dflt_value: string | null; pk: number }>`
         PRAGMA table_info(${sql.id(table)})
     `.execute(db)).rows;
-    if (!columns.length) throw new Error(`Missing migration table: ${table}`);
+    if (!columns.length) throw new SqliteIntegrityError(`Missing migration table: ${table}`);
     const column = columns.find(column => column.name === name);
     if (column) {
         if (column.type.toUpperCase() !== 'TEXT' || column.notnull !== Number(required)
             || column.dflt_value !== (required ? "''" : null) || column.pk !== 0) {
-            throw new Error(`Incompatible migration column: ${table}.${name}`);
+            throw new SqliteIntegrityError(`Incompatible migration column: ${table}.${name}`);
         }
         return;
     }

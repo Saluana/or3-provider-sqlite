@@ -234,7 +234,7 @@ describe('SqliteSyncGatewayAdapter', () => {
             getRawDb().prepare('INSERT INTO workspace_members (id, workspace_id, user_id, role) VALUES (?, ?, ?, ?)').run('roundtrip-member', workspace, 'roundtrip-user', 'owner');
             try {
                 getHookBridge(local).start();
-                await local.transaction('rw', local.threads, local.messages, local.pending_ops, local.tombstones, async () => {
+                await local.transaction('rw', local.threads, local.messages, local.pending_ops, local.tombstones, local.sync_state, async () => {
                     await local.threads.put({ id: 'roundtrip-root', title: 'Roundtrip', status: 'ready', created_at: 1, updated_at: 1, clock: 1, deleted: false, pinned: false, forked: false });
                     for (let index = 0; index < 4; index++) await local.messages.put({ id: `roundtrip-${index}`, thread_id: 'roundtrip-root', role: index % 2 ? 'assistant' : 'user', index,
                         pending: false, deleted: false, created_at: 1, updated_at: 1, clock: 1, data: { content: `Original ${index} ${'Preserve exact source context '.repeat(100)}` } });
@@ -1415,17 +1415,21 @@ describe('SqliteSyncGatewayAdapter', () => {
             const database = d1TestDatabase!.database;
             const prepare = database.prepare.bind(database);
             let returnedBytes = 0;
-            const observe = (statement: ReturnType<typeof prepare>): ReturnType<typeof prepare> => ({
-                bind: (...values) => observe(statement.bind(...values)),
-                all: async <T>() => {
-                    const result = await statement.all<T>();
+            // Preserve statement identity for the D1 emulator's atomic batch.
+            // Observe CTE reads as well as ordinary SELECTs.
+            const observe = (statement: ReturnType<typeof prepare>): ReturnType<typeof prepare> => {
+                const bind = statement.bind.bind(statement);
+                const all = statement.all.bind(statement);
+                statement.bind = (...values) => observe(bind(...values));
+                statement.all = async <T>() => {
+                    const result = await all<T>();
                     returnedBytes += Buffer.byteLength(JSON.stringify(result.results ?? []));
                     return result;
-                },
-                run: <T>() => statement.run<T>(),
-            });
+                };
+                return statement;
+            };
             const spy = vi.spyOn(database, 'prepare').mockImplementation(query =>
-                /^\s*select\b/i.test(query) ? observe(prepare(query)) : prepare(query));
+                /^\s*(select|with)\b/i.test(query) ? observe(prepare(query)) : prepare(query));
             try {
                 if (method === 'pull') {
                     const pull = await adapter.pull(stubEvent, { historyIncarnation: await readHistoryIncarnation(), scope: { workspaceId: WORKSPACE_ID }, cursor: 0, limit: 100 });
@@ -1434,6 +1438,7 @@ describe('SqliteSyncGatewayAdapter', () => {
                     const snapshot = await adapter.snapshot(stubEvent, { historyIncarnation: await readHistoryIncarnation(), scope: { workspaceId: WORKSPACE_ID }, pageSize: 100 });
                     expect(snapshot.nextPageToken).toBeTruthy();
                 }
+                expect(returnedBytes).toBeGreaterThan(800_000);
                 expect(returnedBytes).toBeLessThan(1_100_000);
             } finally { spy.mockRestore(); }
         });

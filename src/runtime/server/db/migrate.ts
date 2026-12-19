@@ -3,6 +3,7 @@
  * Runs all migrations in order on module init.
  */
 import { sql, type Kysely, type Migration, type MigrationProvider, Migrator } from 'kysely';
+import { SqliteIntegrityError } from './kysely';
 import type { Or3SqliteDb } from './schema';
 import * as m001 from './migrations/001_init';
 import * as m002 from './migrations/002_sync_tables';
@@ -138,27 +139,60 @@ class StaticMigrationProvider implements MigrationProvider {
     }
 }
 
-async function assertLatestSchemaIntegrity(
-    db: Kysely<Or3SqliteDb>
-): Promise<void> {
-    const tables = await db.introspection.getTables({
-        withInternalKyselyTables: true,
-    });
-    const tableNames = new Set(tables.map((table) => table.name));
-    const missing = REQUIRED_SCHEMA_TABLES.filter(
-        (tableName) => !tableNames.has(tableName)
-    );
+const migrated = new WeakSet<Kysely<Or3SqliteDb>>();
+
+const SYNC_INDEXES = [
+    ['change_log', 'idx_change_log_op_id', 1, ['op_id']],
+    ['change_log', 'idx_change_log_ws_sv', 0, ['workspace_id', 'server_version']],
+    ['device_cursors', 'idx_device_cursors_ws_user_device', 1, ['workspace_id', 'owner_user_id', 'device_id']],
+    ['tombstones', 'idx_tombstones_ws_table_pk', 1, ['workspace_id', 'table_name', 'pk']],
+] as const;
+
+async function assertLatestSchemaIntegrity(db: Kysely<Or3SqliteDb>): Promise<void> {
+    // Restrict inspection to fixed schema metadata. Never count workspace rows
+    // or attempt a repair on a damaged/restored database during readiness.
+    const { rows } = await sql<{ name: string }>`
+        SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${sql.join(REQUIRED_SCHEMA_TABLES)})
+    `.execute(db);
+    const tableNames = new Set(rows.map(table => table.name));
+    const missing = REQUIRED_SCHEMA_TABLES.filter(name => !tableNames.has(name));
     if (missing.length > 0) {
-        throw new Error(
+        throw new SqliteIntegrityError(
             `SQLite schema integrity check failed; required tables are missing: ${missing.join(', ')}`
         );
     }
+
+    const indexes = await sql<{
+        table_name: string; name: string; is_unique: number; column_name: string;
+    }>`SELECT t.name AS table_name, i.name, i."unique" AS is_unique, c.name AS column_name
+       FROM sqlite_master AS t
+       JOIN pragma_index_list(t.name) AS i
+       JOIN pragma_index_xinfo(i.name) AS c
+       WHERE t.type = 'table' AND t.name IN ('change_log', 'tombstones', 'device_cursors')
+         AND i.name IN (${sql.join(SYNC_INDEXES.map(entry => entry[1]))})
+         AND i.partial = 0 AND c."key" = 1
+       ORDER BY i.name, c.seqno`.execute(db);
+    for (const [table, index, unique, columns] of SYNC_INDEXES) {
+        const keys = indexes.rows.filter(row => row.table_name === table && row.name === index);
+        if (keys.length !== columns.length || keys.some((row, position) =>
+            row.is_unique !== unique || row.column_name !== columns[position])) {
+            throw new SqliteIntegrityError(`SQLite schema integrity check failed; missing or invalid index: ${index}`);
+        }
+    }
+    await readHistoryIncarnation();
+}
+
+export async function assertSqliteReady(db: Kysely<Or3SqliteDb>): Promise<void> {
+    if (!migrated.has(db)) throw new Error('SQLite initialization incomplete');
+    await assertLatestSchemaIntegrity(db);
+    await sql`SELECT 1 FROM users LIMIT 1`.execute(db);
 }
 
 /**
  * Run all pending migrations. Safe to call repeatedly.
  */
 export async function runMigrations(db: Kysely<Or3SqliteDb>): Promise<void> {
+    migrated.delete(db);
     // Old nontransactional rebuilds may have committed DROP/RENAME steps.
     // Do not discard their only surviving copy or silently mark them complete.
     const rebuildTables = [
@@ -170,7 +204,7 @@ export async function runMigrations(db: Kysely<Or3SqliteDb>): Promise<void> {
     const interrupted = (await sql<{ name: string }>`SELECT name FROM sqlite_master
         WHERE type = 'table' AND name IN (${sql.join(rebuildTables)})`.execute(db)).rows;
     if (interrupted.length) {
-        throw new Error(`Recover interrupted SQLite rebuild before retrying migrations; preserved tables: ${interrupted.map(row => row.name).join(', ')}`);
+        throw new SqliteIntegrityError(`Recover interrupted SQLite rebuild before retrying migrations; preserved tables: ${interrupted.map(row => row.name).join(', ')}`);
     }
     const migrator = new Migrator({
         db,
@@ -191,9 +225,12 @@ export async function runMigrations(db: Kysely<Or3SqliteDb>): Promise<void> {
 
     if (error) {
         console.error('[or3-sqlite] migration error:', error);
+        if (error instanceof Error && error.message.startsWith('corrupted migrations:')) {
+            throw new SqliteIntegrityError(error.message, { cause: error });
+        }
         throw error;
     }
 
     await assertLatestSchemaIntegrity(db);
-    await readHistoryIncarnation();
+    migrated.add(db);
 }

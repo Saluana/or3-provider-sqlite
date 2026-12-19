@@ -1,10 +1,12 @@
 /**
  * Nitro plugin: registers SQLite AuthWorkspaceStore + SyncGatewayAdapter.
  *
- * Runs migrations at startup for local runtimes and on the first Worker
- * request for D1, then registers the relevant adapters.
+ * Registers adapters synchronously. Requests wait for local startup or for
+ * the shared first-request D1 migration attempt.
  * Activates for SQLite account workspaces, sync, Connect, background jobs or limits.
  */
+import { createError, sendError } from 'h3';
+import type { NitroApp } from 'nitropack';
 import { defineNitroPlugin } from 'nitropack/runtime/plugin';
 import { registerAuthWorkspaceStore } from '~~/server/auth/store/registry';
 import { registerProviderAdminAdapter } from '~~/server/admin/providers/registry';
@@ -27,13 +29,89 @@ import {
 import { sqliteSyncAdminAdapter } from '../admin/adapters/sync-sqlite';
 import { createSqliteConnectStore } from '../connect/sqlite-connect-store';
 import { createSqlitePluginConnectionStore } from '../plugin-connections/sqlite-connection-store';
-import { getSqliteDriver, initializeSqliteDb } from '../db/kysely';
+import { getSqliteDriver, initializeSqliteDb, SqliteIntegrityError } from '../db/kysely';
 import { runMigrations } from '../db/migrate';
 import { sqliteRateLimitProvider } from '../rate-limit/sqlite-provider';
 import { sqliteBackgroundJobProvider } from '../background-jobs/sqlite-provider';
 import { useRuntimeConfig } from '#imports';
 
 const SQLITE_PROVIDER_ID = 'sqlite';
+
+function unavailable() {
+    return createError({ statusCode: 503, statusMessage: 'SQLite storage is not ready' });
+}
+
+async function admitRequest(ready: Promise<void>): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        await Promise.race([
+            ready,
+            new Promise<never>((_, reject) => {
+                timer = setTimeout(() => reject(unavailable()), 2000);
+            }),
+        ]);
+    } catch {
+        // Preserve the actual cause in startup diagnostics only.
+        throw unavailable();
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+function installGate(app: NitroApp, ready: () => Promise<void>): void {
+    // Nitro 2 catches request hook errors and then routes the request. Guard
+    // the actual handler so a failed migration cannot fall through to stores.
+    if (!app.h3App) {
+        app.hooks.hook('request', ready);
+        return;
+    }
+    const handle = app.h3App.handler;
+    app.h3App.handler = async event => {
+        const path = event.path.split('?')[0];
+        const health = (event.method === 'GET' || event.method === 'HEAD')
+            && (path === '/api/health' || path === '/api/healthz');
+        // Preserve liveness even during initialization. Deep health uses the
+        // admin status probe, which independently verifies completed migrations.
+        if (health && !event.path.includes('?')) return handle(event);
+        try {
+            await ready();
+        } catch {
+            if (health) return handle(event);
+            event.node.res.setHeader('Cache-Control', 'no-store');
+            event.node.res.setHeader('Retry-After', '2');
+            sendError(event, unavailable());
+            return;
+        }
+        return handle(event);
+    };
+}
+
+function d1Readiness(): () => Promise<void> {
+    let current: Promise<void> | undefined;
+    let retryAt = 0;
+    let backoff = 100;
+    return () => {
+        if (current) return current;
+        const delay = Math.max(0, retryAt - Date.now());
+        if (delay > 1000) throw unavailable();
+        const attempt = (async () => {
+            if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+            await runMigrations(await initializeSqliteDb());
+        })();
+        current = attempt;
+        void attempt.catch(error => {
+            if (current !== attempt) return;
+            if (error instanceof SqliteIntegrityError) {
+                console.error('[or3-sqlite] D1 schema requires offline recovery', error);
+                return;
+            }
+            current = undefined;
+            retryAt = Date.now() + backoff;
+            backoff = Math.min(30_000, backoff * 2);
+        });
+        return attempt;
+    };
+}
 
 type RuntimeConfigWithSync = {
     auth?: { enabled?: boolean };
@@ -146,14 +224,15 @@ export default defineNitroPlugin(async (nitroApp) => {
     // but their I/O must happen inside a Worker request context. Keep normal
     // runtimes eager and make D1 initialization/migrations first-request work.
     if (driver === 'd1') {
-        let d1RuntimeInitialization: Promise<void> | undefined;
+        const ready = d1Readiness();
         let nextSnapshotCleanup = 0;
-        nitroApp.hooks.hook('request', async () => {
-            d1RuntimeInitialization ??= initializeSqliteDb().then(runMigrations);
-            await d1RuntimeInitialization;
+        installGate(nitroApp, async () => {
+            await admitRequest(ready());
             if (!validationOnly && Date.now() >= nextSnapshotCleanup) {
                 nextSnapshotCleanup = Date.now() + 60_000;
-                await pruneExpiredSyncSnapshots();
+                await pruneExpiredSyncSnapshots().catch(error => {
+                    console.warn('[or3-sqlite] Snapshot cleanup failed', error);
+                });
             }
         });
         return;
@@ -161,15 +240,22 @@ export default defineNitroPlugin(async (nitroApp) => {
 
     // Nitro 2 invokes plugins synchronously, so registration happens before
     // initialization awaits for strict provider validation to observe it.
-    const db = await initializeSqliteDb();
-    await runMigrations(db);
+    const ready = initializeSqliteDb().then(runMigrations);
+    installGate(nitroApp, () => admitRequest(ready));
+    try {
+        await ready;
+    } catch (error) {
+        // Nitro does not await plugin execution. Keep the gate closed and
+        // report one startup error instead of leaking an unhandled rejection.
+        console.error('[or3-sqlite] Initialization failed', error);
+        return;
+    }
     if (validationOnly) return;
-    await pruneExpiredSyncSnapshots();
-    const snapshotCleanup = setInterval(() => {
-        void pruneExpiredSyncSnapshots().catch(error => {
-            console.warn('[or3-sqlite] Snapshot cleanup failed', error);
-        });
-    }, 60_000);
+    const cleanup = () => pruneExpiredSyncSnapshots().catch(error => {
+        console.warn('[or3-sqlite] Snapshot cleanup failed', error);
+    });
+    await cleanup();
+    const snapshotCleanup = setInterval(cleanup, 60_000);
     snapshotCleanup.unref?.();
     nitroApp.hooks.hook('close', () => { clearInterval(snapshotCleanup); });
 });

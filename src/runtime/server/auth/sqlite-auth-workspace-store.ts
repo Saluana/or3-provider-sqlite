@@ -13,7 +13,7 @@ import type {
     InviteValidationResult,
 } from '~~/server/auth/store/types';
 import type { WorkspaceRole } from '~~/app/core/hooks/hook-types';
-import { getRawDb, getSqliteDb, isD1Driver } from '../db/kysely';
+import { getRawDb, getSqliteDb, isD1Driver, withNativeConnection } from '../db/kysely';
 import type { SignupInvitesTable } from '../db/schema';
 import { d1All, d1Batch, d1Run, type D1SqlStatement } from '../db/d1';
 
@@ -54,9 +54,11 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
 
     async createSignupInvite(input: { id: string; email: string; token_hash: string; expires_at: number; created_by_admin: string }): Promise<{ id: string }> {
         this.db;
-        this.cleanupSignupInvites();
-        getRawDb().prepare('INSERT INTO signup_invites (id, email, token_hash, expires_at, created_at, created_by_admin, retain_until) VALUES (?, ?, ?, ?, ?, ?, ?)')
-            .run(input.id, normalizeEmail(input.email), input.token_hash, input.expires_at, Date.now(), input.created_by_admin, input.expires_at + 90 * 86400_000);
+        await withNativeConnection(() => {
+            this.cleanupSignupInvites();
+            getRawDb().prepare('INSERT INTO signup_invites (id, email, token_hash, expires_at, created_at, created_by_admin, retain_until) VALUES (?, ?, ?, ?, ?, ?, ?)')
+                .run(input.id, normalizeEmail(input.email), input.token_hash, input.expires_at, Date.now(), input.created_by_admin, input.expires_at + 90 * 86400_000);
+        });
         return { id: input.id };
     }
 
@@ -88,14 +90,14 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
     async revokeSignupInvite(input: { id: string }): Promise<{ ok: true } | { ok: false; reason: 'not_found' | 'already_used' }> {
         this.db;
         const raw = getRawDb();
-        return raw.transaction(() => {
+        return withNativeConnection(() => raw.transaction(() => {
             const invite = raw.prepare('SELECT status, expires_at FROM signup_invites WHERE id = ?').get(input.id) as SignupInvitesTable | undefined;
             if (!invite) return { ok: false as const, reason: 'not_found' as const };
             if (invite.status !== 'pending' || invite.expires_at <= Date.now()) return { ok: false as const, reason: 'already_used' as const };
             const now = Date.now();
             raw.prepare("UPDATE signup_invites SET status = 'revoked', revoked_at = ?, retain_until = ? WHERE id = ?").run(now, now + 90 * 86400_000, input.id);
             return { ok: true as const };
-        }).immediate();
+        }).immediate());
     }
 
     private checkSignupInvite(invite: SignupInvitesTable | undefined, input: { email: string; token_hash: string }): SignupValidationResult {
@@ -117,7 +119,7 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
     async acceptSignupInviteAndProvisionUser(input: { invite_id: string; token_hash: string; provider: string; provider_user_id: string; email: string; display_name?: string }): Promise<SignupProvisionResult> {
         this.db;
         const raw = getRawDb();
-        return raw.transaction((): SignupProvisionResult => {
+        return withNativeConnection(() => raw.transaction((): SignupProvisionResult => {
             const invite = raw.prepare('SELECT * FROM signup_invites WHERE id = ?').get(input.invite_id) as SignupInvitesTable | undefined;
             if (invite?.status === 'accepted' && invite.token_hash === input.token_hash && invite.email === normalizeEmail(input.email)
                 && invite.accepted_provider === input.provider && invite.accepted_provider_user_id === input.provider_user_id) {
@@ -138,7 +140,7 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
             raw.prepare("UPDATE signup_invites SET status = 'accepted', accepted_at = ?, user_id = ?, workspace_id = ?, accepted_provider = ?, accepted_provider_user_id = ?, retain_until = ? WHERE id = ?")
                 .run(acceptedAt, userId, workspaceId, input.provider, input.provider_user_id, acceptedAt + 90 * 86400_000, input.invite_id);
             return { ok: true, user_id: userId, workspace_id: workspaceId, workspace_name: 'My Workspace', created: true };
-        }).immediate();
+        }).immediate());
     }
 
     private get db() {
@@ -166,7 +168,7 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
         this.db;
         const raw = getRawDb();
 
-        const userId = raw
+        const userId = await withNativeConnection(() => raw
             .transaction(() => {
                 const existing = raw
                     .prepare(
@@ -232,7 +234,7 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
 
                 return winner.user_id;
             })
-            .immediate();
+            .immediate());
 
         return { userId };
     }
@@ -337,60 +339,52 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
         const now = nowEpoch();
         const name = 'My Workspace';
 
+        // Another tab can finish provisioning after the optimistic reads above.
+        // Recheck inside the atomic write on both runtimes. Only the candidate
+        // actually inserted here may create a membership and set the pointer.
+        const statements = [
+            {
+                sql: `INSERT INTO workspaces (
+                    id, name, description, owner_user_id, created_at, deleted, deleted_at
+                ) SELECT ?, ?, NULL, ?, ?, 0, NULL WHERE NOT EXISTS (
+                    SELECT 1 FROM workspace_members AS m
+                    JOIN workspaces AS w ON w.id = m.workspace_id
+                    WHERE m.user_id = ? AND w.deleted = 0
+                )`,
+                parameters: [workspaceId, name, userId, now, userId],
+            },
+            {
+                sql: `INSERT INTO workspace_members (id, workspace_id, user_id, role, created_at)
+                    SELECT ?, ?, ?, 'owner', ? WHERE changes() = 1`,
+                parameters: [memberId, workspaceId, userId, now],
+            },
+            {
+                sql: 'UPDATE users SET active_workspace_id = ? WHERE id = ? AND changes() = 1',
+                parameters: [workspaceId, userId],
+            },
+        ];
         if (isD1Driver()) {
-            await d1Batch([
-                {
-                    sql: `INSERT INTO workspaces (
-                        id, name, description, owner_user_id, created_at, deleted, deleted_at
-                    ) VALUES (?, ?, NULL, ?, ?, 0, NULL)`,
-                    parameters: [workspaceId, name, userId, now],
-                },
-                {
-                    sql: `INSERT INTO workspace_members (
-                        id, workspace_id, user_id, role, created_at
-                    ) VALUES (?, ?, ?, 'owner', ?)`,
-                    parameters: [memberId, workspaceId, userId, now],
-                },
-                {
-                    sql: 'UPDATE users SET active_workspace_id = ? WHERE id = ?',
-                    parameters: [workspaceId, userId],
-                },
-            ]);
+            await d1Batch(statements);
         } else {
-            await db.transaction().execute(async (tx) => {
-            await tx
-                .insertInto('workspaces')
-                .values({
-                    id: workspaceId,
-                    name,
-                    description: null,
-                    owner_user_id: userId,
-                    created_at: now,
-                    deleted: 0,
-                    deleted_at: null,
-                })
-                .execute();
-
-            await tx
-                .insertInto('workspace_members')
-                .values({
-                    id: memberId,
-                    workspace_id: workspaceId,
-                    user_id: userId,
-                    role: 'owner',
-                    created_at: now,
-                })
-                .execute();
-
-            await tx
-                .updateTable('users')
-                .set({ active_workspace_id: workspaceId })
-                .where('id', '=', userId)
-                .execute();
-            });
+            const raw = getRawDb();
+            await withNativeConnection(() => raw.transaction(() => {
+                for (const statement of statements) {
+                    raw.prepare(statement.sql).run(...statement.parameters);
+                }
+            }).immediate());
         }
-
-        return { workspaceId, workspaceName: name, created: true };
+        const selected = await db.selectFrom('workspace_members as m')
+            .innerJoin('workspaces as w', 'w.id', 'm.workspace_id')
+            .innerJoin('users as u', 'u.id', 'm.user_id')
+            .select(['w.id', 'w.name'])
+            .where('m.user_id', '=', userId)
+            .where('w.deleted', '=', 0)
+            .orderBy(eb => eb('w.id', '=', eb.ref('u.active_workspace_id')), 'desc')
+            .orderBy('m.created_at')
+            .orderBy('w.id')
+            .limit(1)
+            .executeTakeFirstOrThrow();
+        return { workspaceId: selected.id, workspaceName: selected.name, created: selected.id === workspaceId };
     }
 
     async getWorkspaceRole(input: {
@@ -813,7 +807,7 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
         const raw = getRawDb();
         const normalizedEmail = normalizeEmail(input.email);
 
-        return raw
+        return withNativeConnection(() => raw
             .transaction(() => {
                 const now = nowEpoch();
                 const invite = raw
@@ -925,7 +919,7 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
                     ...(personalWorkspace ? { personalWorkspace } : {}),
                 };
             })
-            .immediate();
+            .immediate());
     }
 
     async consumeInvite(input: {
@@ -953,7 +947,7 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
         const raw = getRawDb();
         const normalized = normalizeEmail(input.email);
 
-        return raw
+        return withNativeConnection(() => raw
             .transaction(() => {
                 const now = nowEpoch();
                 raw.prepare(
@@ -1036,7 +1030,7 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
 
                 return { ok: true as const, role: invite.role };
             })
-            .immediate();
+            .immediate());
     }
 
     private async getOrCreateUserInD1(input: {

@@ -22,7 +22,7 @@
             "~/*": ["../or3-chat/app/*"],
             "~": ["../or3-chat/app"],
             "~/types/*": ["../or3-chat/types/*"],
-            "#imports": ["./src/shims/imports.ts"]
+            "#imports": ["./test/support/host-imports.ts"]
         }
     },
     "include": ["src/**/*.ts"],

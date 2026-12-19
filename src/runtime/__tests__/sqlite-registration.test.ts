@@ -1,4 +1,5 @@
 /** Startup wiring must make account storage usable without enabling transfer. */
+import { createApp, eventHandler, toPlainHandler } from 'h3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SqliteAuthWorkspaceStore } from '../server/auth/sqlite-auth-workspace-store';
 import type { RateLimitProvider } from '~~/server/utils/rate-limit/types';
@@ -211,6 +212,85 @@ describe('SQLite Nitro startup registration', () => {
             await sqliteDb.destroySqliteDb();
             d1.close();
         }
+    });
+
+    it('keeps HTTP handlers behind initialization even when Nitro does not await the plugin', async () => {
+        let resume!: () => void;
+        const wait = new Promise<void>(resolve => { resume = resolve; });
+        const initialize = sqliteDb.initializeSqliteDb;
+        vi.spyOn(sqliteDb, 'initializeSqliteDb').mockImplementation(async () => {
+            await wait;
+            return initialize();
+        });
+        const app = createApp();
+        const handler = vi.fn(async () => { await provision('clerk'); return 'ok'; });
+        app.use(eventHandler(handler));
+        const registering = register({ h3App: app, hooks: { hook: vi.fn() } } as never);
+        expect(registrations.workspaces.has('sqlite')).toBe(true);
+        const response = toPlainHandler(app)({ path: '/api/sync/pull', method: 'GET', headers: {} });
+        await Promise.resolve();
+        expect(handler).not.toHaveBeenCalled();
+        await expect(provision('clerk')).rejects.toMatchObject({ statusCode: 503 });
+        resume();
+        await registering;
+        expect((await response).status).toBe(200);
+        expect(handler).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the native handler closed after failed initialization without exposing errors', async () => {
+        const failure = new Error('internal database path');
+        vi.spyOn(sqliteDb, 'initializeSqliteDb').mockRejectedValue(failure);
+        const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const app = createApp();
+        const handler = vi.fn(() => 'unexpected');
+        app.use(eventHandler(handler));
+        await register({ h3App: app, hooks: { hook: vi.fn() } } as never);
+        for (let i = 0; i < 2; i++) {
+            const result = await toPlainHandler(app)({ path: '/api/sync/push', method: 'POST', headers: {} });
+            expect(result.status).toBe(503);
+            expect(JSON.stringify(result.body)).not.toContain(failure.message);
+        }
+        for (const path of ['/api/ready', '/api/health/extra', '/api/healthz/other']) {
+            expect((await toPlainHandler(app)({ path, method: 'GET', headers: {} })).status).toBe(503);
+        }
+        expect(handler).not.toHaveBeenCalled();
+        expect(logged).toHaveBeenCalledTimes(1);
+        for (const path of ['/api/health', '/api/health?deep=true', '/api/healthz']) {
+            expect((await toPlainHandler(app)({ path, method: 'GET', headers: {} })).status).toBe(200);
+        }
+        expect(handler).toHaveBeenCalledTimes(3);
+    });
+
+    it('serializes D1 startup retries after a transient failure', async () => {
+        vi.stubEnv('OR3_SQLITE_DRIVER', 'd1');
+        const d1 = createD1TestDatabase();
+        const initialize = sqliteDb.initializeSqliteDb;
+        const init = vi.spyOn(sqliteDb, 'initializeSqliteDb')
+            .mockRejectedValueOnce(new Error('temporary outage'))
+            .mockImplementation(() => initialize({ driver: 'd1', d1Database: d1.database }));
+        try {
+            const [request] = await start();
+            const first = await Promise.allSettled([request!(), request!()]);
+            expect(first.every(result => result.status === 'rejected' && result.reason.statusCode === 503)).toBe(true);
+            expect(init).toHaveBeenCalledTimes(1);
+            await Promise.all([request!(), request!(), request!()]);
+            await provision('clerk');
+            expect(init).toHaveBeenCalledTimes(2);
+        } finally {
+            await sqliteDb.destroySqliteDb();
+            d1.close();
+        }
+    });
+
+    it('does not retry a failed integrity check on every D1 request', async () => {
+        vi.stubEnv('OR3_SQLITE_DRIVER', 'd1');
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        const init = vi.spyOn(sqliteDb, 'initializeSqliteDb')
+            .mockRejectedValue(new sqliteDb.SqliteIntegrityError('invalid schema'));
+        const [request] = await start();
+        await expect(request!()).rejects.toMatchObject({ statusCode: 503 });
+        await expect(request!()).rejects.toMatchObject({ statusCode: 503 });
+        expect(init).toHaveBeenCalledTimes(1);
     });
 
     it('continues to reject synchronous Connect persistence with D1', async () => {
