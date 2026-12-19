@@ -1,5 +1,5 @@
 import { createError } from 'h3';
-import { getRawDb, isD1Driver } from '../db/kysely';
+import { getRawDb, isD1Driver, withNativeConnection, SqliteIntegrityError } from '../db/kysely';
 import { d1All, d1Batch, type D1SqlStatement } from '../db/d1';
 
 export function validHistoryIncarnation(value: unknown): value is string {
@@ -26,7 +26,7 @@ export async function readHistoryIncarnation(): Promise<string> {
         ? await d1All<{ id: number; incarnation: string }>(query)
         : getRawDb().prepare(query).all() as { id: number; incarnation: string }[];
     if (rows.length !== 1 || rows[0]?.id !== 1 || !validHistoryIncarnation(rows[0]?.incarnation)) {
-        throw new Error('Invalid sync history singleton; offline recovery required');
+        throw new SqliteIntegrityError('Invalid sync history singleton; offline recovery required');
     }
     return rows[0].incarnation;
 }
@@ -47,13 +47,13 @@ export async function historyBatch(statements: D1SqlStatement[], expected?: stri
             return;
         }
         const raw = getRawDb();
-        raw.transaction(() => {
+        await withNativeConnection(() => raw.transaction(() => {
             for (const statement of statements) {
                 const prepared = raw.prepare(statement.sql);
                 if (prepared.reader) prepared.all(...statement.parameters ?? []);
                 else prepared.run(...statement.parameters ?? []);
             }
-        }).immediate();
+        }).immediate());
     } catch (error) {
         if (expected && String(error).includes('OR3_SYNC_HISTORY_CHANGED')) {
             historyChanged(await readHistoryIncarnation());

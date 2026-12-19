@@ -1415,17 +1415,21 @@ describe('SqliteSyncGatewayAdapter', () => {
             const database = d1TestDatabase!.database;
             const prepare = database.prepare.bind(database);
             let returnedBytes = 0;
-            const observe = (statement: ReturnType<typeof prepare>): ReturnType<typeof prepare> => ({
-                bind: (...values) => observe(statement.bind(...values)),
-                all: async <T>() => {
-                    const result = await statement.all<T>();
+            // Preserve statement identity for the D1 emulator's atomic batch.
+            // Observe CTE reads as well as ordinary SELECTs.
+            const observe = (statement: ReturnType<typeof prepare>): ReturnType<typeof prepare> => {
+                const bind = statement.bind.bind(statement);
+                const all = statement.all.bind(statement);
+                statement.bind = (...values) => observe(bind(...values));
+                statement.all = async <T>() => {
+                    const result = await all<T>();
                     returnedBytes += Buffer.byteLength(JSON.stringify(result.results ?? []));
                     return result;
-                },
-                run: <T>() => statement.run<T>(),
-            });
+                };
+                return statement;
+            };
             const spy = vi.spyOn(database, 'prepare').mockImplementation(query =>
-                /^\s*select\b/i.test(query) ? observe(prepare(query)) : prepare(query));
+                /^\s*(select|with)\b/i.test(query) ? observe(prepare(query)) : prepare(query));
             try {
                 if (method === 'pull') {
                     const pull = await adapter.pull(stubEvent, { historyIncarnation: await readHistoryIncarnation(), scope: { workspaceId: WORKSPACE_ID }, cursor: 0, limit: 100 });
@@ -1434,6 +1438,7 @@ describe('SqliteSyncGatewayAdapter', () => {
                     const snapshot = await adapter.snapshot(stubEvent, { historyIncarnation: await readHistoryIncarnation(), scope: { workspaceId: WORKSPACE_ID }, pageSize: 100 });
                     expect(snapshot.nextPageToken).toBeTruthy();
                 }
+                expect(returnedBytes).toBeGreaterThan(800_000);
                 expect(returnedBytes).toBeLessThan(1_100_000);
             } finally { spy.mockRestore(); }
         });

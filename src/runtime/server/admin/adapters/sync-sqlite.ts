@@ -16,7 +16,7 @@ import {
     SYNC_MAINTENANCE_RETENTION_SECONDS,
 } from '../../sync/maintenance-state';
 import { createSqliteSyncGatewayAdapter } from '../../sync/sqlite-sync-gateway-adapter';
-import { sql } from 'kysely';
+import { assertSqliteReady } from '../../db/migrate';
 import { getSqliteDb } from '../../db/kysely';
 import { getSqliteDriver } from '../../db/kysely';
 
@@ -34,7 +34,7 @@ export const sqliteSyncAdminAdapter: ProviderAdminAdapter = {
     kind: 'sync',
 
     async check() {
-        await sql`SELECT 1 FROM users LIMIT 1`.execute(getSqliteDb());
+        await assertSqliteReady(getSqliteDb());
         return { result: 'passed' as const, kind: 'database_read', scope: 'canonical SQLite database', code: 'read_ok' };
     },
 
@@ -74,7 +74,13 @@ export const sqliteSyncAdminAdapter: ProviderAdminAdapter = {
             });
         }
 
-        const backlog = computeSyncMaintenanceBacklog(SYNC_MAINTENANCE_RETENTION_SECONDS);
+        let backlog: number | undefined;
+        try {
+            await assertSqliteReady(getSqliteDb());
+            backlog = computeSyncMaintenanceBacklog(SYNC_MAINTENANCE_RETENTION_SECONDS);
+        } catch {
+            warnings.push({ level: 'error', message: 'SQLite sync storage is unavailable.' });
+        }
 
         return {
             details: {

@@ -168,7 +168,9 @@ OR3_SQLITE_D1_BINDING=DB
 ```
 
 The provider initializes D1 and applies pending migrations on the first Worker
-request, which keeps D1 I/O inside Cloudflare's request context.
+request. Concurrent requests share one attempt. Transient initialization failures
+retry on later requests with a delay that increases from 100 ms to 30 seconds.
+A failed schema integrity check keeps the instance unavailable until recovery.
 
 For D1, use Workers-compatible auth and storage providers. The local Basic
 Auth and filesystem providers depend on Node-native local storage and are not
@@ -186,10 +188,12 @@ server-only and must not be exposed through public runtime configuration.
 | `OR3_SQLITE_PRAGMA_JOURNAL_MODE` | `WAL` | better-sqlite3 and Bun only |
 | `OR3_SQLITE_PRAGMA_SYNCHRONOUS` | `NORMAL` | better-sqlite3 and Bun only |
 | `OR3_SQLITE_ALLOW_IN_MEMORY` | unset | required to run on `:memory:` outside tests; data is lost on restart |
-| `OR3_SQLITE_STRICT` | unset | forbids `:memory:`; requires `OR3_SQLITE_DB_PATH` |
+| `OR3_SQLITE_STRICT` | unset | requires a persistent local file and checks the opened main database |
 
 `OR3_SQLITE_DB_PATH` is required in non-test environments unless
-`OR3_SQLITE_ALLOW_IN_MEMORY=true`; otherwise startup fails with a clear error.
+`OR3_SQLITE_ALLOW_IN_MEMORY=true`. Local drivers reject blank or whitespace-padded
+paths and unknown journal or synchronous modes. Correct the setting after
+checking the existing database location. Turso and D1 ignore local path settings.
 
 OR3 Connect uses the same database with local, Bun, or Turso runtimes:
 
@@ -214,6 +218,12 @@ On server startup, the Nitro plugin:
    and workflow jobs remain addressable across Nitro HMR/module reloads
 7. Initializes the database and runs schema migrations eagerly on local
    runtimes, or on the first Worker request for D1
+
+The HTTP handler waits up to two seconds for initialization. If the database
+is still unavailable, it returns HTTP 503 with a retry delay. The readiness
+probe checks completed migrations, required tables, sync indexes and the
+history singleton. A missing maintenance backlog means the advisory count
+could not be read. A reported zero means the count succeeded.
 
 Registration is skipped when `auth.enabled` is `false`, or when SQLite is not
 selected for account workspaces, Connect or background jobs. Account workspaces
@@ -277,11 +287,17 @@ tables to bypass the error. Migration 033 uses temporary repair indexes for its
 legacy tool-operation updates, preserves its deterministic UUID mapping, and
 does not rerun when already recorded as complete.
 
+Startup verifies the receipt, workspace version, device owner and tombstone
+indexes, including key order and uniqueness. A missing or incompatible index
+requires offline investigation. Make and verify a backup, then check for
+duplicate keys before planning any repair. Startup never rebuilds a missing
+receipt index behind a completed migration ledger.
+
 ### Sync semantics
 
-- **Push**: validates ops (including a 256 KB serialized payload ceiling per operation) → checks `op_id` idempotency → allocates contiguous `server_version` values for admitted change-log entries → applies LWW to materialized tables → upserts tombstones for deletes. D1 admission and version allocation share one atomic batch; rejected notification races consume no versions.
-- **Pull**: returns ordered changes for `server_version > cursor` with limit/pagination, optional table filtering, and `oldestRetainedVersion`. Before reading payloads, a cursor below `max(0, oldestRetainedVersion - 1)` or ahead of the current head receives an empty `requiresSnapshot` response retaining the request cursor. This immediate ahead-of-head check does not detect every database history replacement.
-- **Snapshot**: captures canonical live rows and current tombstones at one `highWatermark`, then serves immutable, keyset-paginated pages ordered by `(tableName, pk, kind)`. Notification live rows are filtered to the session user.
+- **Push** validates operations up to 256 KiB, checks receipt IDs, assigns contiguous versions and applies each write against both the row and the tombstone. Only winning deletes start a new retention interval. Native writes borrow the same connection as admin transactions and finish the outer commit before acknowledging, waking subscribers or emitting hooks. A busy connection can return HTTP 503. D1 admission and version allocation share an atomic batch.
+- **Pull** reads the retention floor, head, physical change window and bounded page bodies in one statement. A missing physical version, a cursor behind retention or a cursor ahead of the head returns an empty `requiresSnapshot` response with the cursor unchanged. Table and private notification filters apply after coverage checks, so a page can advance even when it returns no visible changes.
+- **Snapshot**: captures canonical live rows and current tombstones at one `highWatermark`, then serves immutable, keyset-paginated pages ordered by `(tableName, pk, kind)`. Notification live rows are filtered to the session user. Invalid delete flags retain the original bytes in evidence and produce unavailable markers.
 - **Page size**: pull and snapshot responses target at most 1 MiB of serialized JSON, including the envelope, as well as their row limit. A preliminary size scan limits payloads transferred from the database; the database may still read rows to determine their sizes. Oversized records retain their original bytes in durable evidence and produce unavailable markers within the page bounds. Filtered notifications still advance the pull cursor.
 - **Cursor**: forward-only tracking per authenticated user and device within a workspace. Migration 028 changes the unique key so accounts sharing a browser device ID cannot claim each other’s acknowledgements. Legacy unowned rows are never adopted and expire through normal cursor GC.
 - **Retention safety**: GC is enabled only under the explicit `snapshot-v1` capability. Change-log GC removes only the contiguous version prefix that is both older than retention and acknowledged by every active device, stopping at the first recent or unacknowledged version. It does not certify history already damaged by older GC; that requires a verified recovery boundary.
@@ -301,6 +317,13 @@ HTTP 410 instead of acknowledging a truncated final page.
 
 LWW conflict resolution: incoming wins when `clock` is higher, then when clocks are equal and `hlc` is lexicographically greater, then when `op_id` is greater. Tombstones use the same `(clock, hlc, op_id)` tuple. LWW losers return `applied: false` with the current winner as either `{ kind: 'put', payload, revision }` or `{ kind: 'delete', revision, serverDeletedAt? }`. Idempotent `op_id` retries return `replayed: true` and, if superseded, the current winner. A replay does not allocate another server version.
 
+Push callers advertising `historyIncarnationCapability: 'incarnation-v1'`
+receive the winning value once in `winner`. Older callers retain the legacy
+`payload` field on a new losing write. Split a batch that receives HTTP 413
+and retry with the original operation IDs. Responses are bounded at 2 MiB.
+A D1 batch can already have committed when its result exceeds the budget,
+so preserving those IDs lets the next request reconcile the receipts.
+
 Local, Bun, and Turso runtimes use `BEGIN IMMEDIATE` transactions. D1 uses its
 native atomic batch API for grouped writes.
 
@@ -316,7 +339,7 @@ model execution there; ordinary sync and other D1 features are unchanged.
 Migration 037 adds a nonunique index on `workspace_members.user_id`. Workspace lists and default-workspace recovery can look up an individual user's memberships directly. Rolling back migration 037 removes the index and preserves membership rows.
 
 - `getOrCreateUser` — maps `(provider, provider_user_id)` to internal user (idempotent)
-- `getOrCreateDefaultWorkspace` returns the active workspace when its membership is valid. It repairs a stale selection using the earliest live membership and creates a personal workspace on first login.
+- `getOrCreateDefaultWorkspace` returns the active workspace when its membership is valid. It repairs a stale selection using the earliest live membership and creates a personal workspace on first login. Simultaneous first requests recheck membership in the same atomic write and return the selected workspace.
 - Full workspace CRUD with role-based access checks
 
 ## Backup
@@ -325,6 +348,12 @@ Workspace archives use `backupSnapshot` to include retained Trash file metadata
 and originals. Normal sync snapshots continue to emit tombstones. Archive pages
 share a frozen SQLite/D1 transaction snapshot and reject tokens from another
 snapshot mode. Backup reads do not remove originals or unfinished uploads.
+
+A file delete inserted before any metadata put has a server-authored
+placeholder. An archive can include just its tombstone when no retained
+storage, upload or generation record exists for that workspace and hash.
+Ambiguous legacy `{}` rows, damaged metadata and missing retained originals
+still block a complete archive and require recovery.
 
 For local-file and Bun runtimes, everything lives in a single SQLite file:
 
@@ -341,9 +370,14 @@ databases.
 ```bash
 bun install
 bun run test        # run unit tests
-bun run type-check  # TypeScript validation
-bun run build       # build for distribution
+bun run build       # build the provider and its declarations
+bun run type-check:standalone  # isolated provider types
+bun run type-check  # full types with a prepared sibling host
 ```
+
+The full type check uses generated runtime configuration declarations from
+`../or3-chat/.nuxt/types/runtime-config.d.ts`. Run `bun run nuxt prepare` in
+the sibling checkout first. Standalone checks and tests use local fixtures.
 
 The normal test suite uses a hash-verified snapshot of a reviewed, committed
 host revision; see [its provenance](test/fixtures/host-next.README.md).

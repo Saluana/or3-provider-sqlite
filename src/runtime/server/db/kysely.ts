@@ -4,9 +4,13 @@
  * The default remains better-sqlite3. Bun and Turso expose the same
  * synchronous SQLite shape, while Cloudflare D1 uses its native async binding.
  */
+import { createError } from 'h3';
 import { Kysely, SqliteAdapter, SqliteDialect } from 'kysely';
 import { D1Dialect, type D1Database } from './d1-dialect';
 import type { Or3SqliteDb } from './schema';
+
+/** Persistent integrity faults require operator recovery, not online retries. */
+export class SqliteIntegrityError extends Error {}
 
 export type SqliteDriver = 'better-sqlite3' | 'bun' | 'turso' | 'd1';
 
@@ -151,6 +155,10 @@ function resolveLocalPath(options: SqliteDbOptions | undefined): string {
             'OR3_SQLITE_DB_PATH is required in non-test environments. ' +
                 'Set OR3_SQLITE_ALLOW_IN_MEMORY=true only if you intentionally want ephemeral storage.'
         );
+    }
+
+    if (!path.trim() || path.trim() !== path) {
+        throw new Error('OR3_SQLITE_DB_PATH must not be blank or have surrounding whitespace.');
     }
 
     if (strictMode && path === ':memory:') {
@@ -306,6 +314,10 @@ class TursoStatementAdapter implements SqliteRawStatement {
 class TursoDatabaseAdapter implements SqliteRawDatabase {
     constructor(private readonly database: SqliteRawDatabase) {}
 
+    get inTransaction(): boolean | undefined {
+        return this.database.inTransaction;
+    }
+
     close(): void {
         this.database.close();
     }
@@ -372,8 +384,12 @@ class KyselyDatabaseAdapter implements KyselySqliteDatabase {
 }
 
 function validatePragmaValue(name: string, value: string): string {
-    const normalized = value.trim();
-    if (!/^[a-z0-9_]+$/i.test(normalized)) {
+    const normalized = value.trim().toUpperCase();
+    // SQLite silently maps an unrecognized synchronous mode to OFF.
+    const allowed = name === 'journal_mode'
+        ? ['DELETE', 'TRUNCATE', 'PERSIST', 'MEMORY', 'WAL', 'OFF']
+        : ['OFF', 'NORMAL', 'FULL', 'EXTRA', '0', '1', '2', '3'];
+    if (!allowed.includes(normalized)) {
         throw new Error(`Invalid ${name} pragma value.`);
     }
     return normalized;
@@ -533,19 +549,62 @@ async function initialize(options?: SqliteDbOptions): Promise<Kysely<Or3SqliteDb
         return instance;
     }
 
-    const path = resolveLocalPath(options);
-    rawDb =
-        driver === 'bun'
-            ? await createBunSqliteDatabase(path)
-            : driver === 'turso'
-              ? await createTursoDatabase(options)
-              : await createBetterSqliteDatabase(path);
+    const database =
+        driver === 'turso'
+            ? await createTursoDatabase(options)
+            : driver === 'bun'
+              ? await createBunSqliteDatabase(resolveLocalPath(options))
+              : await createBetterSqliteDatabase(resolveLocalPath(options));
+    try {
+        if (driver !== 'turso') {
+            if (envFlag(process.env.OR3_SQLITE_STRICT)) {
+                const databases = database.prepare('PRAGMA database_list').all();
+                if (!databases.some(row => isRecord(row) && row.name === 'main' &&
+                    typeof row.file === 'string' && row.file.trim().length > 0)) {
+                    throw new Error('OR3_SQLITE_STRICT=true requires a file-backed main database.');
+                }
+            }
+            applyLocalPragmas(database, options);
+        }
+        instance = new Kysely<Or3SqliteDb>({
+            dialect: new NativeSqliteDialect({ database: new KyselyDatabaseAdapter(database) }),
+        });
+        rawDb = database;
+        return instance;
+    } catch (error) {
+        database.close();
+        throw error;
+    }
+}
 
-    if (driver !== 'turso') applyLocalPragmas(rawDb, options);
-    instance = new Kysely<Or3SqliteDb>({
-        dialect: new NativeSqliteDialect({ database: new KyselyDatabaseAdapter(rawDb) }),
+/**
+ * A raw transaction on an already borrowed SQLite connection becomes a
+ * savepoint. Its caller would acknowledge writes that the owner can roll back.
+ * Borrow Kysely's single connection first, then run the entire native operation
+ * synchronously. A caller inside its own transaction must time out safely.
+ */
+export async function withNativeConnection<T>(run: () => T): Promise<T> {
+    const raw = getRawDb();
+    const busy = () => createError({ statusCode: 503, statusMessage: 'SQLite connection busy' });
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+            cancelled = true;
+            reject(busy());
+        }, 1000);
     });
-    return instance;
+    try {
+        const operation = getSqliteDb().connection().execute(async () => {
+            // A timed out lock request remains queued. Never run a late write.
+            if (cancelled || rawDb !== raw || raw.inTransaction) throw busy();
+            clearTimeout(timer);
+            return run();
+        });
+        return await Promise.race([operation, timeout]);
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 /**
@@ -569,9 +628,11 @@ export async function initializeSqliteDb(
  */
 export function getSqliteDb(): Kysely<Or3SqliteDb> {
     if (!instance) {
-        throw new Error(
-            'SQLite DB not initialized — await initializeSqliteDb() before calling getSqliteDb().'
-        );
+        throw createError({
+            statusCode: 503,
+            statusMessage: 'SQLite storage is not ready',
+            message: 'SQLite DB not initialized — await initializeSqliteDb() before calling getSqliteDb().',
+        });
     }
     return instance;
 }
@@ -594,7 +655,11 @@ export function getRawDb(): SqliteRawDatabase {
         const suffix = isD1Driver()
             ? ' Cloudflare D1 uses an async native binding.'
             : '';
-        throw new Error(`SQLite raw DB not initialized.${suffix}`);
+        throw createError({
+            statusCode: 503,
+            statusMessage: 'SQLite storage is not ready',
+            message: `SQLite raw DB not initialized.${suffix}`,
+        });
     }
     return rawDb;
 }

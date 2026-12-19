@@ -36,7 +36,7 @@ export function beginSyncMaintenanceRun(): void {
 
 export function completeSyncMaintenanceRun(input: {
     lastRun: string;
-    backlog: number;
+    backlog: number | undefined;
 }): void {
     state = {
         ...state,
@@ -69,19 +69,19 @@ export function getCachedSyncMaintenanceBacklog(): number | undefined {
 export function computeSyncMaintenanceBacklog(
     retentionSeconds: number,
     force = false
-): number {
+): number | undefined {
     if (!force) {
         const cached = getCachedSyncMaintenanceBacklog();
         if (cached !== undefined) return cached;
     }
 
     const backlog = countEligibleChangeLog(retentionSeconds);
-    backlogCache = { value: backlog, at: Date.now() };
+    backlogCache = backlog === undefined ? undefined : { value: backlog, at: Date.now() };
     state = { ...state, backlog };
     return backlog;
 }
 
-function countEligibleChangeLog(retentionSeconds: number): number {
+function countEligibleChangeLog(retentionSeconds: number): number | undefined {
     try {
         const raw = getRawDb();
         const cutoff = Math.floor(Date.now() / 1000) - retentionSeconds;
@@ -102,7 +102,7 @@ function countEligibleChangeLog(retentionSeconds: number): number {
             .get(cutoff, cutoff) as { cnt: number };
         return row.cnt;
     } catch {
-        return 0;
+        return undefined;
     }
 }
 

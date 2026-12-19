@@ -95,7 +95,24 @@ describe('sqlite db config guards', () => {
         ).resolves.toEqual({ value: 1 });
     });
 
-    it('uses the libSQL-compatible runtime for Turso', async () => {
+    it.each(['', '   ', ' :memory: ', ' database.db', 'database.db '])('rejects ambiguous strict-mode path %j', async path => {
+        process.env.OR3_SQLITE_STRICT = 'true';
+        await expect(initializeSqliteDb({ path })).rejects.toThrow('OR3_SQLITE_DB_PATH');
+        expect(() => getRawDb()).toThrow('not initialized');
+    });
+
+    it('rejects unrecognized durability modes instead of silently disabling synchronous writes', async () => {
+        await expect(initializeSqliteDb({ path: ':memory:', synchronous: 'NORML' })).rejects.toThrow('Invalid synchronous');
+        expect(() => getRawDb()).toThrow('not initialized');
+        await expect(initializeSqliteDb({ path: ':memory:', journalMode: 'WALL' })).rejects.toThrow('Invalid journal_mode');
+        expect(() => getRawDb()).toThrow('not initialized');
+    });
+
+    it('uses the libSQL-compatible runtime for Turso without a local file path', async () => {
+        delete process.env.OR3_SQLITE_DB_PATH;
+        process.env.VITEST = '';
+        process.env.NODE_ENV = 'production';
+        process.env.OR3_SQLITE_STRICT = 'true';
         const db = await initializeSqliteDb({
             driver: 'turso',
             tursoUrl: ':memory:',
@@ -116,6 +133,9 @@ describe('sqlite db config guards', () => {
         delete process.env.OR3_SQLITE_TURSO_AUTH_TOKEN;
         await expect(initializeSqliteDb({ driver: 'turso' })).rejects.toThrow(
             'OR3_SQLITE_TURSO_URL is required'
+        );
+        await expect(initializeSqliteDb({ driver: 'turso', tursoUrl: ':memory:' })).rejects.toThrow(
+            'OR3_SQLITE_TURSO_AUTH_TOKEN is required'
         );
     });
 

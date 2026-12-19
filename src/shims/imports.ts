@@ -38,14 +38,14 @@ export interface RuntimeConfigLike {
     [key: string]: unknown;
 }
 
-export const useRuntimeConfig: () => RuntimeConfigLike = () => {
+export const useRuntimeConfig = (event?: import('h3').H3Event): RuntimeConfigLike => {
     const runtimeConfig = (
         globalThis as typeof globalThis & {
-            useRuntimeConfig?: () => RuntimeConfigLike;
+            useRuntimeConfig?: (event?: import('h3').H3Event) => RuntimeConfigLike;
         }
     ).useRuntimeConfig;
     if (runtimeConfig) {
-        return runtimeConfig();
+        return runtimeConfig(event);
     }
     throw new Error('#imports shim — should never run at runtime');
 };
