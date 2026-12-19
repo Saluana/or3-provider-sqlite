@@ -234,7 +234,7 @@ describe('SqliteSyncGatewayAdapter', () => {
             getRawDb().prepare('INSERT INTO workspace_members (id, workspace_id, user_id, role) VALUES (?, ?, ?, ?)').run('roundtrip-member', workspace, 'roundtrip-user', 'owner');
             try {
                 getHookBridge(local).start();
-                await local.transaction('rw', local.threads, local.messages, local.pending_ops, local.tombstones, async () => {
+                await local.transaction('rw', local.threads, local.messages, local.pending_ops, local.tombstones, local.sync_state, async () => {
                     await local.threads.put({ id: 'roundtrip-root', title: 'Roundtrip', status: 'ready', created_at: 1, updated_at: 1, clock: 1, deleted: false, pinned: false, forked: false });
                     for (let index = 0; index < 4; index++) await local.messages.put({ id: `roundtrip-${index}`, thread_id: 'roundtrip-root', role: index % 2 ? 'assistant' : 'user', index,
                         pending: false, deleted: false, created_at: 1, updated_at: 1, clock: 1, data: { content: `Original ${index} ${'Preserve exact source context '.repeat(100)}` } });
