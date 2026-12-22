@@ -113,6 +113,7 @@ describe('SqliteAuthWorkspaceStore', () => {
 
             const ids = new Set(calls.map((c) => c.userId));
             expect(ids.size).toBe(1);
+            expect(calls.filter(call => call.createdUser)).toHaveLength(1);
 
             const db = getSqliteDb();
             const authCount = await db

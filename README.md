@@ -338,7 +338,7 @@ model execution there; ordinary sync and other D1 features are unchanged.
 
 Migration 037 adds a nonunique index on `workspace_members.user_id`. Workspace lists and default-workspace recovery can look up an individual user's memberships directly. Rolling back migration 037 removes the index and preserves membership rows.
 
-- `getOrCreateUser` — maps `(provider, provider_user_id)` to internal user (idempotent)
+- `getOrCreateUser` — maps `(provider, provider_user_id)` to internal user (idempotent). Native SQLite and D1 return `createdUser: true` only to the request whose candidate ID won the identity write. The host uses this result to avoid duplicate signup events.
 - `getOrCreateDefaultWorkspace` returns the active workspace when its membership is valid. It repairs a stale selection using the earliest live membership and creates a personal workspace on first login. Simultaneous first requests recheck membership in the same atomic write and return the selected workspace.
 - Full workspace CRUD with role-based access checks
 

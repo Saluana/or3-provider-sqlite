@@ -160,7 +160,7 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
         providerUserId: string;
         email?: string;
         displayName?: string;
-    }): Promise<{ userId: string }> {
+    }): Promise<{ userId: string; createdUser: boolean }> {
         if (isD1Driver()) {
             return this.getOrCreateUserInD1(input);
         }
@@ -168,7 +168,7 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
         this.db;
         const raw = getRawDb();
 
-        const userId = await withNativeConnection(() => raw
+        return withNativeConnection(() => raw
             .transaction(() => {
                 const existing = raw
                     .prepare(
@@ -181,7 +181,7 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
                     | undefined;
 
                 if (existing) {
-                    return existing.user_id;
+                    return { userId: existing.user_id, createdUser: false };
                 }
 
                 const candidateUserId = uid();
@@ -232,11 +232,9 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
                     ).run(candidateUserId, candidateUserId);
                 }
 
-                return winner.user_id;
+                return { userId: winner.user_id, createdUser: winner.user_id === candidateUserId };
             })
             .immediate());
-
-        return { userId };
     }
 
     async getUser(input: {
@@ -1038,7 +1036,7 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
         providerUserId: string;
         email?: string;
         displayName?: string;
-    }): Promise<{ userId: string }> {
+    }): Promise<{ userId: string; createdUser: boolean }> {
         const candidateUserId = uid();
         const now = nowEpoch();
         const results = await d1Batch([
@@ -1089,7 +1087,7 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
                 candidateUserId
             );
         }
-        return { userId: winner.user_id };
+        return { userId: winner.user_id, createdUser: winner.user_id === candidateUserId };
     }
 
     private async validateInviteInD1(input: {
