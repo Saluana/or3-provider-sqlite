@@ -2,7 +2,7 @@
 
 SQLite sync and workspace store provider for OR3 Chat. Provides a lightweight, self-hosted alternative to Convex for SSR cloud mode.
 
-Requires **Node.js 24.22.1 or newer on the 24.x line**, matching OR3 Chat. Development and CI pin **24.22.1** in `.node-version`.
+Requires **Node.js 24.22.1 or newer on the 24.x line**, matching OR3 Chat. Development and CI pin **24.24.0** in `.node-version`.
 
 ## Release 0.0.31
 
@@ -639,3 +639,13 @@ The provider stores private template publication and setup records for OR3 works
 ## Linked document previews
 
 Compatible hosts can request a read-only preview during first sync. SQLite checks current membership, workspace and document visibility in the point read. It returns up to 900 characters of paragraph and heading text. Trashed documents, oversized rows, and documents without supported text use the normal sync flow.
+
+### Local dependency maintenance
+
+Use the pinned Bun version and `bun install --frozen-lockfile`. The development
+toolchain overrides `tar` to 8.1.12 for security fixes. The prepare script
+applies a compatibility patch to `@mapbox/node-pre-gyp` 2.0.3 for promise-based
+archive creation and stream extraction. Keep the override, patch and prepare
+step together until the upstream dependency supports a patched tar release.
+After changing them, verify a clean install, build, tests and a packed install
+in OR3 Chat. The host manages its own transitive dependency fixes.
