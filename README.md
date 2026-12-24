@@ -267,6 +267,18 @@ Ordered migrations create and evolve all tables:
   them current with triggers. Stream viewers can poll a revision without
   loading response text or execution data. Lease renewals alone leave it unchanged.
 
+- **040_agent_inbox** adds private grants, turns with alert state, and encrypted OAuth adapter records.
+  Only the better-sqlite3 sync provider registers inbox capability v1. The host keeps the trial off
+  outside the disposable fixture. User deletion removes inbox rows, membership removal revokes access,
+  and disconnect keeps history. The host vault owns routine credentials. Include both SQLite and
+  the vault in coordinated backups. Text is readable by the server. The trial expires after 24 hours.
+  With dispatch stopped, restore only to an isolated target, call the store's `restore()` before
+  startup to invalidate every grant and discard issuer state, remove restored routine secrets through
+  the vault, and rotate issuer keys. Require new consent. Never re-enable a restored queue directly.
+  Stop dispatch with `OR3_MCP_DISPATCH=false` or disable the entire feature with `OR3_MCP_ENABLED=false`
+  and restart. Keep the additive tables in place. `OR3_MCP_RETENTION_DAYS` sets a positive age limit
+  for settled turns. Otherwise history remains until deletion.
+
 Background-job claims reset text and iteration progress back to the durable
 checkpoint when reclaiming an expired lease, matching the memory/Convex recovery
 contract. The provider implements `findJobByIdempotencyKey`, which lets the

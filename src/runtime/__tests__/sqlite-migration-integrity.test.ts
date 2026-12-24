@@ -41,6 +41,16 @@ describe('SQLite migration integrity boundaries', () => {
         if (result.error) throw result.error;
     }
 
+    it('adds inbox capability to a populated 039 database without changing existing users', async () => {
+        const db = await initializeSqliteDb({ path: ':memory:' });
+        await migrateThrough(db as unknown as Kysely<unknown>, '039_background_job_controls');
+        await sql`INSERT INTO users(id,display_name) VALUES ('existing','Existing user')`.execute(db);
+        await runMigrations(db);
+        expect((await sql`SELECT id,display_name FROM users`.execute(db)).rows)
+            .toEqual([{ id: 'existing', display_name: 'Existing user' }]);
+        expect((await sql`SELECT * FROM mcp_grants`.execute(db)).rows).toEqual([]);
+    });
+
     it.each(['native', 'd1'])('backfills and tracks lightweight job controls on %s', async driver => {
         const d1 = driver === 'd1' ? createD1TestDatabase() : undefined;
         try {
@@ -156,7 +166,7 @@ describe('SQLite migration integrity boundaries', () => {
             expect((await sql`SELECT op_id,payload_json FROM change_log`.execute(db)).rows).toEqual([{op_id:repairedId,payload_json:'{'}]);
             expect((await sql`SELECT op_id,data_json FROM s_kv`.execute(db)).rows).toEqual([{op_id:repairedId,data_json:'{'}]);
             expect((await sql`SELECT name FROM kysely_migration WHERE name > '032_sync_observations' ORDER BY name`.execute(db)).rows).toEqual([
-                {name:'033_tool_result_operation_ids'},{name:'034_sync_intent_fingerprint'},{name:'035_sync_unavailable_records'},{name:'036_sync_history_incarnation'},{name:'037_workspace_members_by_user'},{name:'038_workspace_templates'},{name:'039_background_job_controls'}]);
+                {name:'033_tool_result_operation_ids'},{name:'034_sync_intent_fingerprint'},{name:'035_sync_unavailable_records'},{name:'036_sync_history_incarnation'},{name:'037_workspace_members_by_user'},{name:'038_workspace_templates'},{name:'039_background_job_controls' }, { name: '040_agent_inbox' }]);
             const {SqliteSyncGatewayAdapter} = await import('../server/sync/sqlite-sync-gateway-adapter');
             const {readHistoryIncarnation} = await import('../server/sync/history-incarnation');
             const page = await new SqliteSyncGatewayAdapter().pull({} as H3Event,{scope:{workspaceId:'ws'},cursor:0,limit:10,historyIncarnation:await readHistoryIncarnation()});
@@ -457,7 +467,7 @@ describe('SQLite migration integrity boundaries', () => {
             expect(getRawDb().prepare("SELECT execution_json FROM background_jobs WHERE id = 'preserved'").get())
                 .toEqual({ execution_json: '{"version":1}' });
             expect(getRawDb().prepare("SELECT name FROM kysely_migration WHERE name > '029_delegation_wait' ORDER BY name").all())
-                .toEqual([{ name: '030_storage_generations' }, { name: '031_storage_generation_uploads' }, { name: '032_sync_observations' }, { name: '033_tool_result_operation_ids' }, { name: '034_sync_intent_fingerprint' }, { name: '035_sync_unavailable_records' }, { name: '036_sync_history_incarnation' }, { name: '037_workspace_members_by_user' }, { name: '038_workspace_templates' }, { name: '039_background_job_controls' }]);
+                .toEqual([{ name: '030_storage_generations' }, { name: '031_storage_generation_uploads' }, { name: '032_sync_observations' }, { name: '033_tool_result_operation_ids' }, { name: '034_sync_intent_fingerprint' }, { name: '035_sync_unavailable_records' }, { name: '036_sync_history_incarnation' }, { name: '037_workspace_members_by_user' }, { name: '038_workspace_templates' }, { name: '039_background_job_controls' }, { name: '040_agent_inbox' }]);
         } finally {
             vi.restoreAllMocks();
             await destroySqliteDb();

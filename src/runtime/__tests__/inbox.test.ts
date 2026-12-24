@@ -1,0 +1,176 @@
+import { it, expect, afterEach, vi } from 'vitest';
+import { mkdtemp, rm, copyFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { getRawDb, initializeSqliteDb, destroySqliteDb } from '../server/db/kysely';
+import { runMigrations } from '../server/db/migrate';
+import { createInboxStore } from '../server/mcp/store';
+
+const owner = { owner: 'me', workspace: 'ws' };
+afterEach(async () => { vi.useRealTimers(); await destroySqliteDb(); });
+async function open(path = ':memory:') {
+    const db = await initializeSqliteDb({ path });
+    await runMigrations(db);
+    return createInboxStore();
+}
+function activate(s: ReturnType<typeof createInboxStore>, key = 'one') {
+    const { id } = s.invite(owner, 'name', key, 1);
+    s.pair(owner, key, key, 'challenge', 1);
+    s.confirm(id, 'challenge');
+    s.routine(id);
+    const first = s.read(id)!;
+    expect(() => s.reply(id, first.requestId, 'wrong')).toThrow();
+    s.reply(id, first.requestId, 'challenge');
+    return id;
+}
+it('consumes once, expires at ten minutes and scopes invitations', async () => {
+    const s = await open();
+    vi.useFakeTimers();
+    s.invite(owner, 'name', 'old', 1);
+    vi.advanceTimersByTime(600000);
+    expect(() => s.pair(owner, 'old', 'a', 'c', 1)).toThrow('expired');
+    s.invite(owner, 'name', 'new', 1);
+    expect(() => s.pair({ ...owner, owner: 'other' }, 'new', 'a', 'c', 1)).toThrow();
+    const results = await Promise.allSettled(['a','b'].map(async k => s.pair(owner, 'new', k, 'c', 1)));
+    expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(1);
+});
+it('preserves a single slot, ambiguous delivery, read and delayed answers through restart', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'inbox-'));
+    const path = join(dir, 'test.sqlite');
+    try {
+        let s = await open(path);
+        const restart = async () => { await destroySqliteDb(); s = await open(path); };
+        const id = activate(s);
+        const other = activate(s, 'two');
+        const sends = await Promise.allSettled(['a','b'].map(async k => s.send(id, k, 'question')));
+        expect(sends.filter(r => r.status === 'fulfilled')).toHaveLength(1);
+        await restart();
+        const a = s.status(id, 'a')!;
+        expect(s.send(id, 'a', 'question')).toEqual(a);
+        expect(() => s.send(id, 'a', 'changed')).toThrow('conflict');
+        expect(s.claim()?.request).toBe(a.requestId);
+        await restart();
+        expect(s.claim()).toBeUndefined();
+        expect(s.read(id)?.alert).toBe('uncertain');
+        await restart();
+        expect(s.read(id)?.state).toBe('fetched');
+        expect(() => s.reply(other, a.requestId, 'wrong')).toThrow('missing');
+        s.stop(id, a.requestId);
+        const second = s.send(id, 'b', 'next');
+        const answers = await Promise.all(Array.from({length:20}, async () => s.reply(id, a.requestId, 'late')));
+        expect(new Set(answers).size).toBe(1);
+        expect(s.status(id, 'a')?.reply?.late).toBe(true);
+        expect(s.read(id)?.requestId).toBe(second.requestId);
+        expect(() => s.reply(id, a.requestId, 'different')).toThrow('conflict');
+        s.revoke(id);
+        expect(() => s.read(id)).toThrow();
+        expect(() => s.reply(id, second.requestId, 'denied')).toThrow();
+        expect(s.page(id).turns.length).toBe(3);
+    } finally { await destroySqliteDb(); await rm(dir, { recursive: true, force: true }); }
+});
+it('bounds known failures and invalidates restored authority, secrets and account data', async () => {
+    const s = await open();
+    vi.useFakeTimers();
+    const db = getRawDb();
+    db.exec("INSERT INTO users(id) VALUES('me'),('other')");
+    const id = activate(s);
+    s.send(id, 'a', 'test');
+    for (let i=1; i<=3; i++) {
+        const claim = s.claim()!;
+        expect(claim.attempt).toBe(i);
+        s.finish(claim, 'failed');
+        expect(s.claim()).toBeUndefined();
+        vi.advanceTimersByTime(60000);
+    }
+    expect(s.status(id,'a')?.alert).toBe('failed');
+    s.restore();
+    expect(s.maintain(1).map(g => g.id)).toEqual([id]);
+    s.cleaned(id);
+    expect(s.maintain(1)).toEqual([]);
+    expect(() => s.read(id)).toThrow();
+    s.maintain(1, Date.now()+1);
+    expect(s.page(id).turns).toHaveLength(0);
+    activate(s,'three');
+    db.exec("DELETE FROM users WHERE id='me'");
+    expect(s.list(owner)).toEqual([]);
+    expect(db.prepare('SELECT * FROM mcp_turns').all()).toEqual([]);
+    expect(db.prepare('SELECT id FROM users').all()).toEqual([{id:'other'}]);
+});
+it('pages 1000 turns for concurrent readers without leaking unrelated content', async () => {
+    const s = await open();
+    const id = activate(s);
+    const other = activate(s, 'two');
+    s.send(other,'a','SENTINEL');
+    const db = getRawDb();
+    db.exec('CREATE TABLE unshared(id INTEGER PRIMARY KEY, content TEXT)');
+    for(let i=0;i<100;i++) db.prepare('INSERT INTO unshared(content) VALUES(?)').run('SENTINEL');
+    const start = s.page(id).cursor;
+    for (let i=0;i<1000;i++) {
+        const t = s.send(id, String(i), 'q');
+        s.read(id);
+        s.reply(id, t.requestId, 'answer');
+    }
+    async function traverse() {
+        let cursor = start;
+        const seen = new Set<string>();
+        for (;;) {
+            const page = s.page(id, cursor);
+            expect(page.turns.length).toBeLessThanOrEqual(25);
+            expect(JSON.stringify(page)).not.toContain('SENTINEL');
+            for(const t of page.turns) seen.add(t.requestId);
+            cursor = page.cursor;
+            if (!page.more) break;
+            await Promise.resolve();
+        }
+        return seen.size;
+    }
+    expect(await Promise.all([traverse(),traverse()])).toEqual([1000,1000]);
+    for(const [query,index] of [
+        ["agent='x' AND changed>1 ORDER BY changed",'mcp_changes'],
+        ["alert='waiting' AND due<=1 ORDER BY due",'mcp_due'],
+    ] as const) expect(JSON.stringify(db.prepare('EXPLAIN QUERY PLAN SELECT * FROM mcp_turns WHERE '+query+' LIMIT 25').all())).toContain(index);
+    s.erase(id);
+    expect(s.page(id,start).reset).toBe(true);
+    expect(() => s.send(id,'1','q')).toThrow('conflict');
+});
+
+it('restores an older physical backup offline and discards all authority before reopening', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'inbox-restore-'));
+    const path = join(dir, 'live.sqlite');
+    const backup = join(dir, 'backup.sqlite');
+    try {
+        let s = await open(path);
+        const id = activate(s);
+        s.send(id, 'client', 'saved');
+        s.saveIssuer({ kind: 'Grant', id: 'key', uid: null, binding: 'one', owner: 'me',
+            payload: 'encrypted', expires: Date.now() + 60000 });
+        await destroySqliteDb();
+        await copyFile(path, backup);
+        s = await open(path);
+        s.revoke(id);
+        expect(s.findIssuer('Grant', 'key')).toBeUndefined();
+        await destroySqliteDb();
+        s = await open(backup);
+        expect(s.get(id)?.status).toBe('active');
+        s.restore();
+        expect(s.findIssuer('Grant', 'key')).toBeUndefined();
+        expect(s.claim()).toBeUndefined();
+        expect(() => s.read(id)).toThrow('denied');
+        expect(s.status(id, 'client')?.text).toBe('saved');
+        expect(s.maintain(1).map(g => g.id)).toEqual([id]);
+    } finally { await destroySqliteDb(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it('remembers an interrupted first vault write without letting an agent read early', async () => {
+    const s = await open();
+    const { id } = s.invite(owner, 'name', 'digest', 1);
+    s.pair(owner, 'digest', 'binding', 'challenge', 1);
+    s.confirm(id, 'challenge');
+    s.reserveRoutine(id);
+    expect(s.read(id)).toBeUndefined();
+    expect(s.claim()).toBeUndefined();
+    expect(s.maintain(2).map(g => g.id)).toEqual([id]);
+    expect(s.get(id)?.status).toBe('revoked');
+    s.cleaned(id);
+    expect(s.maintain(2)).toEqual([]);
+});

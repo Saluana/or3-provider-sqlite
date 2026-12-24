@@ -30,6 +30,7 @@ import * as m022 from './migrations/022_canonical_chat_reader';
 import * as m023 from './migrations/023_legacy_chat_seek_index';
 
 const REQUIRED_SCHEMA_TABLES = [
+    'mcp_grants', 'mcp_turns', 'mcp_issuer',
     'users',
     'auth_accounts',
     'workspaces',
@@ -90,6 +91,7 @@ import { readHistoryIncarnation } from '../sync/history-incarnation';
 
 import * as m038 from './migrations/038_workspace_templates';
 import * as m039 from './migrations/039_background_job_controls';
+import * as m040 from './migrations/040_agent_inbox';
 
 const migrations: Record<string, Migration> = {
     '001_init': m001,
@@ -131,6 +133,7 @@ const migrations: Record<string, Migration> = {
     '037_workspace_members_by_user': m037,
     '038_workspace_templates': m038,
     '039_background_job_controls': m039,
+    '040_agent_inbox': m040,
 };
 
 class StaticMigrationProvider implements MigrationProvider {

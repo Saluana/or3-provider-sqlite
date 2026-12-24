@@ -20,3 +20,4 @@ export function getJobConfig() {
         completedJobRetentionMs: 60 * 60 * 1000
     };
 }
+export const registerInboxStore = () => {};

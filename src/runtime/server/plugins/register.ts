@@ -13,6 +13,8 @@ import { registerProviderAdminAdapter } from '~~/server/admin/providers/registry
 import { createWorkspaceTemplateStore } from '../admin/stores/workspace-templates';
 import { registerAdminStoreProvider } from '~~/server/admin/stores/registry';
 import { registerSyncGatewayAdapter } from '~~/server/sync/gateway/registry';
+import { registerInboxStore } from '~~/server/mcp/store';
+import { createInboxStore } from '../mcp/store';
 import { registerWebhookStore } from '~~/server/utils/webhooks/store/registry';
 import { registerConnectStore } from '~~/server/connect/store/registry';
 import { registerPluginConnectionStore } from '~~/server/utils/plugins/connections/store/registry';
@@ -161,6 +163,10 @@ export default defineNitroPlugin(async (nitroApp) => {
         SQLITE_PROVIDER_ID,
         sqliteBackgroundJobProvider
     );
+
+    if (syncSelected && driver === 'better-sqlite3') {
+        registerInboxStore({ id: SQLITE_PROVIDER_ID, create: () => createInboxStore() });
+    }
 
     if (syncSelected) {
         registerSyncGatewayAdapter({
