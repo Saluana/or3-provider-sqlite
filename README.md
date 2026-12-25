@@ -272,9 +272,10 @@ Ordered migrations create and evolve all tables:
   outside the disposable fixture. User deletion removes inbox rows, membership removal revokes access,
   and disconnect keeps history. The host vault owns routine credentials. Include both SQLite and
   the vault in coordinated backups. Text is readable by the server. The trial expires after 24 hours.
-  With dispatch stopped, restore only to an isolated target, call the store's `restore()` before
-  startup to invalidate every grant and discard issuer state, remove restored routine secrets through
-  the vault, and rotate issuer keys. Require new consent. Never re-enable a restored queue directly.
+  Restoring a backup with OR3's own tools ends every connection in the same offline step as the
+  history reset, and the host removes routine keys the restored database no longer knows. People
+  connect their agents again. After any other kind of restore, call the store's `restore()` before
+  startup. If the issuer's keys were in the backup, replace those too.
   Stop dispatch with `OR3_MCP_DISPATCH=false` or disable the entire feature with `OR3_MCP_ENABLED=false`
   and restart. Keep the additive tables in place. `OR3_MCP_RETENTION_DAYS` sets a positive age limit
   for settled turns. Otherwise history remains until deletion.
