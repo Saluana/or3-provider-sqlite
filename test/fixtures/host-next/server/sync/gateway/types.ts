@@ -30,6 +30,7 @@ import type {
     SnapshotRequest,
     SnapshotResponse,
 } from '~~/shared/sync/types';
+import type { DocumentPreview } from '~~/shared/sync/document-preview';
 import type { FileKind } from '~~/shared/files/file-kind';
 import type {
     AdmitChatGenerationResult,
@@ -202,6 +203,7 @@ export interface SyncGatewayAdapter {
         canonicalChatHistory?: 'v1';
         /** Transactional preservation/admission for catalog, Trash and file memberships. */
         workspaceItems?: 'v1';
+        explorer?: 'v1';
         /** `readChatHistory` resolves explicit and legacy project ownership (`project_ownership`). */
         projectOwnership?: 'v1';
         /** Bounded deleted-metadata queries for read-only accounting, not deletion coordination. */
@@ -213,6 +215,8 @@ export interface SyncGatewayAdapter {
      * Must verify source identity/visibility and retain bytes beyond GC/expiry.
      * A failure rejects the page; never return a reference before durable commit.
      */
+    /** Providers with separately deployed backends can verify readiness per workspace. */
+    getExplorerCapability?(event: H3Event, scope: { workspaceId: string }): Promise<'v1' | undefined>;
     retainUnavailableRecord?(event: H3Event, input: {
         scope: SyncScope;
         source: 'pull' | 'snapshot';
@@ -232,6 +236,9 @@ export interface SyncGatewayAdapter {
      * generation admission receipt. This is called only after HTTP auth and
      * workspace authorization have produced the immutable actor.
      */
+    hasSettledChatGeneration?(actor: CanonicalHistoryActor,
+        identity: import('~~/shared/chat/background-history').AdmissionIdentity,
+        admission?: ChatGenerationAdmissionEnvelope): Promise<boolean>;
     admitChatGeneration?(
         actor: CanonicalHistoryActor,
         input: ChatGenerationAdmissionEnvelope
@@ -279,6 +286,19 @@ export interface SyncGatewayAdapter {
      * @returns Pull response with changes and next cursor
      */
     pull(event: H3Event, input: PullRequest): Promise<PullResponse>;
+
+    /** Optional point read of a current, visible document for the verified
+     * principal. Check the live workspace, document type, Trash and provider
+     * visibility rules before returning a bounded plain-text excerpt. Do not
+     * read change logs, create a snapshot or return nested content/attachments.
+     * Return null for missing, hidden or unsupported documents. Honor signal
+     * and return an identity-bound result; never trust an ID from another scope. */
+    readDocumentPreview?(event: H3Event, input: {
+        workspaceId: string;
+        principalId: string;
+        documentId: string;
+        signal: AbortSignal;
+    }): Promise<DocumentPreview | null>;
 
     /** One bounded page from a consistent materialized snapshot. */
     snapshot?(

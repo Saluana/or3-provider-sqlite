@@ -4,6 +4,13 @@ SQLite sync and workspace store provider for OR3 Chat. Provides a lightweight, s
 
 Requires **Node.js 24.22.1 or newer on the 24.x line**, matching OR3 Chat. Development and CI pin **24.24.0** in `.node-version`.
 
+## Release 0.0.40
+
+Requires an OR3 host with the agent inbox contract, `server/mcp/store.ts`: [Saluana/or3-chat commit `dcfeff1b6116a9cad93885bfdc7ed6413dd21dd0`](https://github.com/Saluana/or3-chat/commit/dcfeff1b6116a9cad93885bfdc7ed6413dd21dd0) or later. An older host cannot build with this version. Update OR3 and the provider together.
+
+- Adds migration `040_agent_inbox` and the inbox store for cloud agents. The host keeps the feature off by default.
+- The tables are additive. SQLite 0.0.39 refuses to start on a database that already has migration 040, so going back means restoring the backup taken before the update.
+
 ## Release 0.0.31
 
 Requires an OR3 host with the matching sync contracts: [Saluana/or3-chat commit `2f34682144f8cef26f76248cebf2c62f4c1178f8`](https://github.com/Saluana/or3-chat/commit/2f34682144f8cef26f76248cebf2c62f4c1178f8) or a later commit on `or3-cloud` containing those contracts. Upgrade the host and provider together; do not activate this provider on an older host.

@@ -1,3 +1,6 @@
+/** Rejected before dispatch by published pre-incarnation Cloud servers. */
+export const CLOUD_MUTATION_INTENT = 'mutation-incarnation-v1';
+
 import type { z } from 'zod';
 import type { PullUnavailableRecordSchema, SnapshotUnavailableRecordSchema } from './schemas';
 export type PullUnavailableRecord = z.infer<typeof PullUnavailableRecordSchema>;
@@ -41,6 +44,10 @@ export interface ChangeStamp {
  * Pending operation in the outbox waiting to be pushed
  */
 export interface PendingOp {
+    /** Local ownership only. Unattributed intent cannot be assigned by a later login. */
+    accountId?: string;
+    /** Local winner sharing this operation's in-flight lease. */
+    supersededBy?: string;
     id: string;
     tableName: string;
     operation: 'put' | 'delete';
@@ -117,6 +124,7 @@ export interface PullRequest {
     /** Reader capability required before generic file metadata is returned. */
     fileKindCapability?: FileKindCapability;
     workspaceItemCapability?: WorkspaceItemCapability;
+    explorerCapability?: 'v1';
     unavailableRecordCapability?: 'unavailable-v1';
 }
 
@@ -160,6 +168,7 @@ export interface SnapshotRequest {
     /** Reader capability required before generic file metadata is returned. */
     fileKindCapability?: FileKindCapability;
     workspaceItemCapability?: WorkspaceItemCapability;
+    explorerCapability?: 'v1';
     unavailableRecordCapability?: 'unavailable-v1';
 }
 
@@ -197,6 +206,8 @@ export interface SnapshotResponse {
     highWatermark: number;
     items: SnapshotItem[];
     unavailable?: SnapshotUnavailableRecord[];
+    /** Optional count of authorized entries in this frozen capture, on its first page. */
+    totalRecords?: number;
     nextPageToken: string | null;
 }
 
@@ -214,6 +225,7 @@ export interface PushBatch {
     /** Writer capability required before generic file metadata is accepted. */
     fileKindCapability?: FileKindCapability;
     workspaceItemCapability?: WorkspaceItemCapability;
+    explorerCapability?: 'v1';
 }
 
 /**
@@ -285,6 +297,8 @@ export interface SyncProviderAuth {
  * Subscribe options for real-time providers
  */
 export interface SyncSubscribeOptions {
+    /** Transport boundary errors must reach the lifecycle owner before auth cleanup. */
+    onError?: (error: unknown) => void | Promise<void>;
     historyIncarnation?: string | null;
     cursor?: number;
     limit?: number;
@@ -316,6 +330,7 @@ export interface SyncProvider {
         historyRetention?: 'snapshot-v1';
         /** Cursor-complete pages with acknowledged, provider-owned pagination. */
         subscriptionPages?: 'v1';
+        pacedCursorAcknowledgements?: true;
     };
 
     /**
@@ -391,6 +406,11 @@ export interface Tombstone {
  * Sync state - persisted sync metadata
  */
 export interface SyncState {
+    /** Durable transport pause; stored separately from the history guard and coverage. */
+    protocolPause?: 'older-server' | 'unsupported';
+    pauseId?: string;
+    /** Birth-only proof of purely local authorship; consumed by first installation. */
+    firstBindEligible?: boolean;
     historyIncarnation?: string | null;
     phase?: 'unbound' | 'ready' | 'resetting';
     resetTarget?: string | null;

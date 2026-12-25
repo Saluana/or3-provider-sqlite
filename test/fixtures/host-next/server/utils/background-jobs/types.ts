@@ -137,6 +137,8 @@ export interface BackgroundJob {
         args?: string;
         result?: string;
         error?: string;
+        /** Display clock only, in Unix milliseconds. Keep the execution journal private. */
+        startedAt?: number;
         argument_fingerprint?: string;
         transcript?: CanonicalToolResult;
         /** Credential-free child outcomes retained with the parent transcript. */
@@ -144,6 +146,8 @@ export interface BackgroundJob {
         runtime?: 'client' | 'server' | 'hybrid';
         /** Length of the assistant text when this call's results arrived. */
         text_offset?: number;
+        tool_round?: number;
+        tool_round_position?: number;
     }>;
     /** Workflow execution state snapshot */
     workflow_state?: WorkflowMessageData;
@@ -174,6 +178,8 @@ export interface BackgroundJobExecution {
     workspaceModels?: import('~~/shared/ai/workspace-models').WorkspaceModels;
     /** Durable Stop intent. The live worker settles its buffered aborted snapshot. */
     cancellationRequestedAt?: number;
+    /** Ordinary chat round, fenced before sending a billable request. */
+    modelDispatch?: 'ready' | 'started';
     /** Immutable canonical-history admission captured before paid execution. */
     history?: ChatGenerationAdmissionEnvelope;
     /** Text that is already represented by a durable tool-loop checkpoint. */
@@ -190,6 +196,9 @@ export interface BackgroundJobExecution {
     normalizedToolState?: NormalizedStreamState;
     /** Remaining calls from the current assistant tool-call batch. */
     pendingToolCalls?: BackgroundPendingToolCall[];
+    /** Private, lease-fenced state. Never included in provider messages or job views. */
+    toolReceipts?: import('./durable-tools').Receipt[];
+    media?: import('../or-media/admission').MediaAdmission;
     /** Present while execution is parked for the originating browser. */
     clientToolCall?: BackgroundClientToolCall;
     /** Server-owned delegation, present only for qualified persistent providers. */
@@ -366,7 +375,7 @@ export interface BackgroundJobProvider {
     /** A rejected atomic progress write throws instead of silently ignoring abort. */
     readonly progressWritesCheckAbort?: boolean;
     /** Small lifecycle projection; ownership is enforced exactly like getJob. */
-    getJobControl?(jobId: string, userId: string): Promise<{
+    getJobControl?(jobId: string, userId: string, signal?: AbortSignal): Promise<{
         status: BackgroundJob['status']; attempts: number; leaseOwner?: string; workspaceId?: string;
         /** Monotonic revision of all viewer-visible fields; absent on legacy jobs. */
         revision?: number;
@@ -385,7 +394,7 @@ export interface BackgroundJobProvider {
      * Constraints:
      * - `userId` must be validated unless it is `'*'`.
      */
-    getJob(jobId: string, userId: string): Promise<BackgroundJob | null>;
+    getJob(jobId: string, userId: string, signal?: AbortSignal): Promise<BackgroundJob | null>;
 
     /**
      * Append or update streaming progress for a job.
@@ -562,6 +571,12 @@ export interface BackgroundJobProvider {
         options?: { from?: GenerationHistoryPhase[] }
     ): Promise<boolean>;
 
+    /** Atomically choose ready or finalization_pending from the stored status. */
+    completeAdmissionHistoryPhase?(jobId: string, userId: string): Promise<BackgroundJob | null>;
+
+    /** Delay a failed history delivery without holding up other jobs. */
+    deferHistoryRetry?(jobId: string, userId: string, options?: { minDelayMs?: number }): Promise<void>;
+
     /** Return a bounded page of jobs whose canonical history delivery is pending. */
     getPendingHistoryJobs?(limit: number): Promise<BackgroundJob[]>;
 
@@ -608,6 +623,7 @@ export interface BackgroundJobConfig {
     maxConcurrentJobs: number;
     /** Maximum concurrent streaming jobs per user */
     maxConcurrentJobsPerUser: number;
+    maxConcurrentJobsPerWorkspace: number;
     /** Job timeout in milliseconds */
     jobTimeoutMs: number;
     /** Retention window for completed jobs in milliseconds */
@@ -621,6 +637,7 @@ export interface BackgroundJobConfig {
 export const DEFAULT_CONFIG: BackgroundJobConfig = {
     maxConcurrentJobs: 20,
     maxConcurrentJobsPerUser: 5,
+    maxConcurrentJobsPerWorkspace: 10,
     jobTimeoutMs: 5 * 60 * 1000,
     completedJobRetentionMs: 5 * 60 * 1000,
 };

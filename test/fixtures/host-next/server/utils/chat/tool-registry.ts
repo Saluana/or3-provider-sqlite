@@ -10,11 +10,13 @@
 
 import type { ToolDefinition, ToolExecutionAdmission, ToolExecutionContext, ToolRuntime } from '~/utils/chat/types';
 import { getShutdownRuntime } from '../shutdown/runtime';
+import { CONNECTOR_TOOL_PREFIX, DEVICE_CONNECTOR_TOOL_PREFIX } from '~~/shared/chat/connector-tool-names';
 import { toolDefinitionEquals } from '~~/shared/chat/tool-policy';
 import { searchDelegationModels, type DelegationCatalogModel } from '~~/shared/openrouter/delegation-model-catalog';
 import { validateToolArguments, validateToolDefinition, validateToolDefinitions } from '~~/shared/chat/tool-schema';
 import {
     executeWithAbortTimeout,
+    toolCallObserver,
     toolExecutionErrorMessage,
     ToolExecutionTimeoutError,
 } from '~~/shared/chat/tool-execution';
@@ -30,6 +32,14 @@ import {
     removeServerToolOwner,
     removeServerToolOwnership,
 } from './tool-ownership';
+
+import type { PluginToolCallActionMap } from '../../../packages/plugin-sdk/src/contracts';
+
+type ToolHooks = { [K in keyof PluginToolCallActionMap]: (event: PluginToolCallActionMap[K]) => void | Promise<void> };
+
+declare module 'nitropack' {
+    interface NitroRuntimeHooks extends ToolHooks {}
+}
 
 export type LegacyToolHandler<TArgs = Record<string, unknown>> = (
     args: TArgs
@@ -69,10 +79,11 @@ function useV2Surface(): boolean {
 async function withTimeout(
     handler: (signal: AbortSignal) => Promise<string> | string,
     signal: AbortSignal,
-    timeoutMs: number
+    timeoutMs: number,
+    observe: ReturnType<typeof toolCallObserver>
 ): Promise<{ result: string | null; timedOut: boolean; error?: string }> {
     try {
-        const result = await executeWithAbortTimeout({ signal, timeoutMs, execute: handler });
+        const result = await executeWithAbortTimeout({ signal, timeoutMs, execute: handler, observe });
 
         if (typeof result !== 'string') {
             return { result: null, timedOut: false,
@@ -145,14 +156,37 @@ export function listServerTools(): RegisteredServerTool[] {
     return Array.from(registry.values());
 }
 
+type UntrustedTool = { function?: { name?: unknown } | null } | null;
+
+export const CONNECTOR_TOOLS_UNAVAILABLE = 'Connectors need an open chat. Start this reply in the foreground.';
+
+export function hasReservedConnectorTools(tools: unknown): boolean {
+    // Request tools are untrusted, so any entry may lack a function.
+    return Array.isArray(tools) && tools.some((tool: UntrustedTool) => {
+        const name = tool?.function?.name;
+        return typeof name === 'string' && name.startsWith(CONNECTOR_TOOL_PREFIX);
+    });
+}
+
+/** Device connectors are client tool descriptions; never a server runtime binding. */
+export function hasDeviceConnectorTools(tools: unknown): boolean {
+    return Array.isArray(tools) && tools.some((tool: UntrustedTool) => {
+        const name = tool?.function?.name;
+        return typeof name === 'string' && name.startsWith(DEVICE_CONNECTOR_TOOL_PREFIX);
+    });
+}
+
 /** Validate provider-visible definitions and bind server/hybrid tools to handlers. */
 export function validateServerToolRequest(
     tools: unknown,
     runtimeHints: unknown,
-    requireServerMatches: boolean
+    requireServerMatches: boolean,
+    rejectBrowserConnectors = false
 ): { valid: true } | { valid: false; error: string } {
     const definitions = validateToolDefinitions(tools);
     if (!definitions.valid) return definitions;
+    if (rejectBrowserConnectors && (hasReservedConnectorTools(definitions.value) || hasDeviceConnectorTools(definitions.value)))
+        return { valid: false, error: CONNECTOR_TOOLS_UNAVAILABLE };
     if (!requireServerMatches) return { valid: true };
 
     const hints = runtimeHints && typeof runtimeHints === 'object' && !Array.isArray(runtimeHints)
@@ -255,7 +289,14 @@ export async function executeServerTool(
             return tool.handler(parsed.value, { ...baseContext, abortSignal });
         })),
         baseContext.abortSignal,
-        tool.timeoutMs
+        tool.timeoutMs,
+        toolCallObserver({
+            tool: toolName, callId: baseContext.callId, requestId: baseContext.requestId,
+            threadId: baseContext.threadId, messageId: baseContext.messageId, workspaceId: baseContext.workspaceId,
+            runtime: 'server', source: 'tool',
+        }, (key, event) => {
+            if (typeof useNitroApp === 'function') void useNitroApp().hooks.callHook(key, event).catch(() => {});
+        })
     );
 
     // Both returned text and thrown errors may contain retrieved content.

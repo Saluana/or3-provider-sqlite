@@ -50,6 +50,8 @@ export type InviteProvisionResult =
           userId: string;
           role: WorkspaceRole;
           createdUser: boolean;
+          /** Newly created private default when accepting an ambient team invitation. */
+          personalWorkspace?: { workspaceId: string; workspaceName: string };
       }
     | { ok: false; reason: InviteAcceptanceFailureReason };
 
@@ -114,14 +116,15 @@ export interface AuthWorkspaceStore {
      * Resolves an internal user ID from an external provider's identity.
      * Must be idempotent; creates a new user if one does not exist.
      *
-     * @returns The internal unique ID for the user.
+     * @returns The internal user ID. Stores supporting createdUser report
+     * whether this request inserted the identity in the atomic write.
      */
     getOrCreateUser(input: {
         provider: string;
         providerUserId: string;
         email?: string;
         displayName?: string;
-    }): Promise<{ userId: string }>;
+    }): Promise<{ userId: string; createdUser?: boolean; firstWorkspace?: { workspaceId: string; workspaceName: string } }>;
 
     /**
      * Purpose:
@@ -150,10 +153,12 @@ export interface AuthWorkspaceStore {
 
     /**
      * Purpose:
-     * Retrieves all workspaces where the user holds an active membership.
+     * Retrieves live workspace memberships. Stores may narrow the indexed lookup
+     * to workspaceId. Callers still match the returned id for older providers.
      */
     listUserWorkspaces(
-        userId: string
+        userId: string,
+        workspaceId?: string
     ): Promise<
         Array<{
             id: string;
@@ -259,6 +264,10 @@ export interface AuthWorkspaceStore {
         workspaceId: string;
         tokenHash: string;
     }): Promise<InviteProvisionResult>;
+
+    /** Join the team atomically while a new user starts in their own private workspace.
+     * Existing users keep their active selection. Older stores omit this capability. */
+    acceptInviteWithPersonalWorkspace?(input: Parameters<NonNullable<AuthWorkspaceStore['acceptInviteAndProvisionUser']>>[0]): Promise<InviteProvisionResult>;
 
     /**
      * Purpose:

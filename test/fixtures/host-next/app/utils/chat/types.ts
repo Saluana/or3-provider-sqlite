@@ -16,7 +16,9 @@ export type { TextPart, ImagePart, FilePart, ContentPart, ToolCall } from '~~/sh
  * Canonical chat message shape used by UI and persistence layers.
  */
 export interface ChatMessage extends AiMessage {
+    answerVersions?: import('./answer-revisions').AnswerVersionNavigation;
     id?: string;
+    thread_id?: string;
     stream_id?: string;
     file_hashes?: string | null;
     reasoning_text?: string | null;
@@ -28,6 +30,9 @@ export interface ChatMessage extends AiMessage {
     created_at?: number | null;
 }
 
+// Used only by the native composer to give its preview the durable row's key.
+export const COMPOSER_MESSAGE_ID = Symbol('composer message id');
+
 export interface SendMessageParams {
     cardOrigin?: import('~~/shared/chat/tool-card-data').CardOrigin;
     /** @deprecated Project-chat attachments are added automatically; this field is ignored. */
@@ -35,7 +40,7 @@ export interface SendMessageParams {
     /** Explicit read-only omission inspection, followed by a one-use confirmation. */
     inspectLossyRequest?: boolean;
     lossyConfirmation?: import('~~/shared/chat/context-budget').LossyRequestPreview;
-    files?: { type: string; url: string }[];
+    files?: MessageFileRef[];
     model?: string;
     file_hashes?: string[];
     extraTextParts?: string[];
@@ -60,6 +65,8 @@ export interface SendMessageParams {
     retryExcludedMessageIds?: readonly string[];
     /** Revisions atomically superseded with the admitted replacement user row. */
     retryReplacement?: readonly import('~/db/messages').MessageRevision[];
+    /** An explicit Retry may replay only this saved request. */
+    retryRecoveryRequestId?: string;
     /** Runs after the new user row is durable, before response generation. */
     onUserPersisted?: (userMessageId: string) => void | Promise<void>;
 }
@@ -89,7 +96,7 @@ export type SendFailureReason =
 export type SendResult =
     | { status: 'accepted'; requestId: string; userMessageId?: string; assistantMessageId?: string }
     | { status: 'rejected'; requestId?: string; reason: SendFailureReason; error?: string; lossyPreview?: import('~~/shared/chat/context-budget').LossyRequestPreview }
-    | { status: 'failed'; requestId: string; reason: SendFailureReason; error: string; userMessageId?: string; assistantMessageId?: string }
+    | { status: 'failed'; requestId: string; reason: SendFailureReason; error: string; userMessageId?: string; assistantMessageId?: string; recoverPrompt?: true }
     | { status: 'aborted'; requestId: string; reason: 'aborted'; userMessageId?: string; assistantMessageId?: string }
     | { status: 'complete'; requestId: string; userMessageId: string; assistantMessageId: string }
     | { status: 'detached'; requestId: string; reason: 'detached'; userMessageId?: string; assistantMessageId?: string };
@@ -110,6 +117,8 @@ export type ToolRuntime = 'hybrid' | 'client' | 'server';
 
 /** Request-scoped authority and cancellation passed to every tool handler. */
 export interface ToolExecutionContext {
+    /** Explicit host execution without a chat or a model. */
+    origin?: 'widget';
     /** Recheck captured registry/project authority inside a host mutation transaction. */
     assertToolAuthorized?: () => Promise<void>;
     projectId?: string | null;
@@ -120,12 +129,16 @@ export interface ToolExecutionContext {
     callId: string;
     requestId: string;
     abortSignal: AbortSignal;
+    /** Remaining image allowance for this reply before client tool submissions. */
+    generatedImageLimit?: number;
     /** Model settings captured from the request that admitted this tool call. */
     parentModel?: { model: string; thinking: boolean; reasoningEffort?: string | null };
 }
 
 /** Immutable admission decision associated with a provider-visible tool call. */
 export interface ToolExecutionAdmission {
+    /** Trusted confirmation event for a single portable widget invocation. */
+    widgetConfirmation?: MouseEvent;
     definition: ToolDefinition;
     /** Async pre-handler revalidation, outside storage transactions. Never forwarded into local authorization guards. */
     beforeExecute?: () => Promise<void>;
@@ -155,6 +168,8 @@ export interface ToolDefinition {
         descriptionHint?: string;
         defaultEnabled?: boolean;
         category?: string;
+        /** Host-only connection identity captured with an admitted Cloud connector tool. */
+        cloudConnector?: import('~~/shared/chat/cloud-connectors').CloudConnectorBinding;
     };
     runtime?: ToolRuntime;
 }
@@ -171,3 +186,12 @@ export type ToolChoice =
 
 // Re-export from shared location (single source of truth)
 export type { ORStreamEvent } from '~~/shared/openrouter/parseOpenRouterSSE';
+
+/** Existing message attachment reference, with an optional selection filename. */
+export interface MessageFileRef {
+    type: string;
+    url: string;
+    name?: string;
+}
+
+export type ChatReasoningOptions = { thinking?: boolean; reasoningEffort?: string | null };

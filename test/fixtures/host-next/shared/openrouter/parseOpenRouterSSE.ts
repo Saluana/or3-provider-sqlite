@@ -14,7 +14,7 @@ import {
     OpenRouterStreamError,
 } from './errors';
 
-import { normalizeProviderRequestUsage, type AiEvent } from '../ai/events';
+import { normalizeProviderRequestUsage, type AiCompletionNotice, type AiEvent } from '../ai/events';
 export { normalizeProviderRequestUsage } from '../ai/events';
 export type { ProviderRequestUsage } from '../ai/events';
 export type ORStreamEvent = AiEvent;
@@ -27,6 +27,7 @@ export type ORStreamEvent = AiEvent;
 export type StreamedFieldMode = 'delta' | 'cumulative-snapshot';
 
 export interface ParseOpenRouterSSEOptions {
+    onToolArgumentProgress?: () => void;
     streamedFieldMode?: StreamedFieldMode;
 }
 
@@ -42,7 +43,7 @@ interface ContentPart {
 interface ImagePart { url?: string; image_url?: ImageUrlObject }
 interface ToolCallDelta {
     index?: number;
-    id?: string;
+    id?: string | null;
     function?: { name?: string; arguments?: string };
 }
 interface ReasoningDetail { type?: string; text?: string; summary?: string }
@@ -82,13 +83,14 @@ interface AccumulatedToolCall {
     function: { name: string; arguments: string };
     yielded: boolean;
     argumentsExceeded: boolean;
+    argumentBytes: number;
+    endsWithHighSurrogate: boolean;
 }
 
 const ERROR_FINISH_REASONS = new Set([
     'error',
     'failed',
     'cancelled',
-    'content_filter',
 ]);
 
 function mergeStreamedField(
@@ -131,15 +133,27 @@ export async function* parseOpenRouterSSE(
     const emittedImages = new Set<string>();
     const textStreamedByChoice = new Map<number, boolean>();
     const toolCallMap = new Map<string, AccumulatedToolCall>();
+    const callKeysById = new Map<string, string>();
+    const nextImplicitIndex = new Map<number, number>();
+    const latestCallKey = new Map<number, string>();
     let buffer = '';
+    let bufferBytes = 0;
+    let trailingCR = false;
     let dataLines: string[] = [];
+    let dataBytes = 0;
     let sourceDone = false;
     /**
      * Verified termination: `[DONE]` or a recognized finish reason. EOF
      * without one means the transport ended early and the output is partial.
      * Held in an object so closure mutation survives TypeScript narrowing.
      */
-    const termination = { verified: false, truncated: false, refused: false };
+    const termination: { verified: boolean; truncated: boolean; notice?: AiCompletionNotice } = { verified: false, truncated: false };
+    const doneEvent = (): AiEvent => ({
+        type: 'done',
+        ...(termination.notice ? { notice: termination.notice } : {}),
+        ...(termination.truncated ? { truncated: true } : {}),
+        ...(termination.notice === 'provider_refused' ? { refused: true } : {}),
+    });
     let responseModel: string | undefined;
     let responseId: string | undefined;
     let lastUsageIdentity: string | undefined;
@@ -170,7 +184,7 @@ export async function* parseOpenRouterSSE(
 
     const parsePayload = (data: string): ORStreamEvent[] | 'done' => {
         if (data.trim() === '[DONE]') {
-            if ([...toolCallMap.values()].some(call => !call.yielded))
+            if (!termination.notice && [...toolCallMap.values()].some(call => !call.yielded))
                 throw new OpenRouterProtocolError('OpenRouter stream ended with an unfinished tool call');
             return 'done';
         }
@@ -211,11 +225,16 @@ export async function* parseOpenRouterSSE(
             }
             if (finishReason) {
                 termination.verified = true;
-                if (finishReason === 'length') termination.truncated = true;
+                if (finishReason === 'length') {
+                    termination.truncated = true;
+                    termination.notice ??= 'output_limit';
+                }
             }
 
             const delta = choice.delta ?? {};
-            if (typeof delta.refusal === 'string' && delta.refusal.trim() || typeof choice.message?.refusal === 'string' && choice.message.refusal.trim()) termination.refused = true;
+            if (finishReason === 'content_filter' || typeof delta.refusal === 'string' && delta.refusal.trim()
+                || typeof choice.message?.refusal === 'string' && choice.message.refusal.trim())
+                termination.notice = 'provider_refused';
             let reasoningYielded = false;
             if (Array.isArray(delta.reasoning_details)) {
                 for (const detail of delta.reasoning_details) {
@@ -251,8 +270,21 @@ export async function* parseOpenRouterSSE(
 
             if (Array.isArray(delta.tool_calls)) {
                 for (const toolCallDelta of delta.tool_calls) {
-                    const index = toolCallDelta.index ?? 0;
-                    const mapKey = `idx_${choiceIndex}_${index}`;
+                    const id = toolCallDelta.id;
+                    const idKey = id ? `${choiceIndex}:${id}` : undefined;
+                    // Without an index, a known ID or the latest call identifies the continuation.
+                    let mapKey = toolCallDelta.index != null ? undefined
+                        : idKey ? callKeysById.get(idKey) : latestCallKey.get(choiceIndex);
+                    if (!mapKey) {
+                        let index = toolCallDelta.index ?? 0;
+                        if (toolCallDelta.index == null && idKey) {
+                            index = nextImplicitIndex.get(choiceIndex) ?? 0;
+                            while (toolCallMap.has(`idx_${choiceIndex}_${index}`)) index++;
+                            nextImplicitIndex.set(choiceIndex, index + 1);
+                        }
+                        mapKey = `idx_${choiceIndex}_${index}`;
+                    }
+                    latestCallKey.set(choiceIndex, mapKey);
                     let accumulated = toolCallMap.get(mapKey);
                     if (!accumulated) {
                         accumulated = {
@@ -262,14 +294,16 @@ export async function* parseOpenRouterSSE(
                             function: { name: '', arguments: '' },
                             yielded: false,
                             argumentsExceeded: false,
+                            argumentBytes: 0,
+                            endsWithHighSurrogate: false,
                         };
                         toolCallMap.set(mapKey, accumulated);
                     }
-                    if (toolCallDelta.id !== undefined) {
-                        if (typeof toolCallDelta.id !== 'string' || !toolCallDelta.id.trim()
-                            || (accumulated.id && accumulated.id !== toolCallDelta.id))
+                    if (id !== undefined && !(accumulated.id && (id === null || id === ''))) {
+                        if (typeof id !== 'string' || !id.trim() || (accumulated.id && accumulated.id !== id))
                             throw new OpenRouterProtocolError('Invalid or conflicting streamed tool call ID');
-                        accumulated.id = toolCallDelta.id;
+                        accumulated.id = id;
+                        if (idKey) callKeysById.set(idKey, mapKey);
                     }
                     const fn = toolCallDelta.function;
                     if (fn?.name) {
@@ -279,25 +313,29 @@ export async function* parseOpenRouterSSE(
                             streamedFieldMode
                         );
                     }
-                    if (typeof fn?.arguments === 'string' && !accumulated.argumentsExceeded) {
-                        const merged = mergeStreamedField(
-                            accumulated.function.arguments,
-                            fn.arguments,
-                            streamedFieldMode
-                        );
-                        if (utf8Bytes(merged) > MAX_TOOL_ARGUMENT_BYTES) {
+                    const args = fn?.arguments;
+                    if (typeof args === 'string' && args.length && !accumulated.argumentsExceeded) {
+                        const append = streamedFieldMode === 'delta';
+                        // A surrogate pair split across JSON strings encodes
+                        // as four UTF-8 bytes, versus two three-byte replacements.
+                        const joinedPair = append && accumulated.endsWithHighSurrogate && /^[\uDC00-\uDFFF]/.test(args);
+                        accumulated.argumentBytes = (append ? accumulated.argumentBytes : 0) + utf8Bytes(args) - (joinedPair ? 2 : 0);
+                        accumulated.endsWithHighSurrogate = /[\uD800-\uDBFF]$/.test(args);
+                        if (accumulated.argumentBytes > MAX_TOOL_ARGUMENT_BYTES) {
                             accumulated.function.arguments = JSON.stringify({
                                 _or3_error: `Tool arguments exceed ${MAX_TOOL_ARGUMENT_BYTES} UTF-8 bytes`,
                             });
                             accumulated.argumentsExceeded = true;
                         } else {
-                            accumulated.function.arguments = merged;
+                            const previous = accumulated.function.arguments;
+                            accumulated.function.arguments = mergeStreamedField(previous, args, streamedFieldMode);
+                            if (accumulated.function.arguments.length > previous.length) options.onToolArgumentProgress?.();
                         }
                     }
                 }
             }
 
-            if (finishReason && toolCallMap.size > 0) {
+            if (finishReason && !termination.notice && toolCallMap.size > 0) {
                 for (const toolCall of toolCallMap.values()) {
                     if (toolCall.choiceIndex !== choiceIndex || toolCall.yielded) continue;
                     if (!toolCall.id || !toolCall.function.name.trim())
@@ -363,6 +401,7 @@ export async function* parseOpenRouterSSE(
             if (dataLines.length === 0) return null;
             const data = dataLines.join('\n');
             dataLines = [];
+            dataBytes = 0;
             return data;
         }
         if (line.startsWith(':')) return null;
@@ -371,20 +410,21 @@ export async function* parseOpenRouterSSE(
         let value = colon === -1 ? '' : line.slice(colon + 1);
         if (value.startsWith(' ')) value = value.slice(1);
         if (field === 'data') {
-            dataLines.push(value);
-            if (utf8Bytes(dataLines.join('\n')) > MAX_SSE_EVENT_BYTES) {
+            dataBytes += utf8Bytes(value) + (dataLines.length ? 1 : 0);
+            if (dataBytes > MAX_SSE_EVENT_BYTES) {
                 throw new OpenRouterProtocolError(
                     `SSE event exceeds ${MAX_SSE_EVENT_BYTES} UTF-8 bytes`
                 );
             }
+            dataLines.push(value);
         }
         return null;
     };
 
     const pullLine = (atEof: boolean): string | null => {
-        for (let index = 0; index < buffer.length; index += 1) {
+        const index = buffer.search(/[\r\n]/);
+        if (index >= 0) {
             const char = buffer[index];
-            if (char !== '\n' && char !== '\r') continue;
             if (char === '\r' && index === buffer.length - 1 && !atEof) return null;
             const line = buffer.slice(0, index);
             const width = char === '\r' && buffer[index + 1] === '\n' ? 2 : 1;
@@ -403,12 +443,18 @@ export async function* parseOpenRouterSSE(
         for (;;) {
             const { done, value } = await reader.read();
             sourceDone = done;
-            buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
-            if (utf8Bytes(buffer) > MAX_SSE_EVENT_BYTES) {
+            const chunk = done ? decoder.decode() : decoder.decode(value, { stream: true });
+            if (!done && !chunk) continue;
+            buffer += chunk;
+            bufferBytes += utf8Bytes(chunk);
+            if (bufferBytes > MAX_SSE_EVENT_BYTES) {
                 throw new OpenRouterProtocolError(
                     `SSE line exceeds ${MAX_SSE_EVENT_BYTES} UTF-8 bytes`
                 );
             }
+            // A large image can span many network reads. Only inspect the
+            // assembled line when a delimiter arrives or a split CRLF resolves.
+            if (!done && !trailingCR && !/[\r\n]/.test(chunk)) continue;
 
             for (;;) {
                 const line = pullLine(done);
@@ -417,23 +463,25 @@ export async function* parseOpenRouterSSE(
                 if (payload === null) continue;
                 const result = parsePayload(payload);
                 if (result === 'done') {
-                    yield { type: 'done', ...(termination.truncated ? { truncated: true as const } : {}), ...(termination.refused ? { refused: true as const } : {}) };
+                    yield doneEvent();
                     return;
                 }
                 for (const event of result) yield event;
             }
+            bufferBytes = buffer ? utf8Bytes(buffer) : 0;
+            trailingCR = buffer.endsWith('\r');
 
             if (done) {
                 if (dataLines.length > 0) {
                     const result = parsePayload(dataLines.join('\n'));
                     dataLines = [];
                     if (result === 'done') {
-                        yield { type: 'done', ...(termination.truncated ? { truncated: true as const } : {}), ...(termination.refused ? { refused: true as const } : {}) };
+                        yield doneEvent();
                         return;
                     }
                     for (const event of result) yield event;
                 }
-                if ([...toolCallMap.values()].some(call => !call.yielded))
+                if (!termination.notice && [...toolCallMap.values()].some(call => !call.yielded))
                     throw new OpenRouterProtocolError('OpenRouter stream ended with an unfinished tool call');
                 if (!termination.verified) {
                     // The transport ended without [DONE] or a recognized finish
@@ -443,7 +491,7 @@ export async function* parseOpenRouterSSE(
                         'OpenRouter stream ended before a terminal finish reason'
                     );
                 }
-                yield { type: 'done', ...(termination.truncated ? { truncated: true as const } : {}), ...(termination.refused ? { refused: true as const } : {}) };
+                yield doneEvent();
                 return;
             }
         }

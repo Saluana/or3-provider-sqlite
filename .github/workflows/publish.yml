@@ -54,7 +54,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: Saluana/or3-chat
-          ref: 2f34682144f8cef26f76248cebf2c62f4c1178f8
+          ref: dcfeff1b6116a9cad93885bfdc7ed6413dd21dd0
           path: qualification-host
       - name: Install canonical host qualification dependencies
         working-directory: qualification-host
