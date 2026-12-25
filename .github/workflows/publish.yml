@@ -12,11 +12,20 @@ on:
 permissions:
   contents: read
 
+# Cancel superseded pull request runs only. Pushes, tags and manual runs each get
+# their own group, so they are never cancelled or queued behind another run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   qualify:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     permissions:
       contents: read
+    env:
+      OR3_CHAT_HOST_REF: 2f34682144f8cef26f76248cebf2c62f4c1178f8
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -26,8 +35,18 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.5.0
+      # Release tags build the published archive, so they skip the shared cache.
+      - name: Restore Bun package cache
+        id: bun_cache
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-clean-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}-${{ env.OR3_CHAT_HOST_REF }}
+          restore-keys: bun-clean-v1-${{ runner.os }}-${{ runner.arch }}-
       - run: npm install --global npm@11
-      - run: bun install --frozen-lockfile
+      # copyfile keeps patch-package edits out of Bun's cached package files.
+      - run: bun install --frozen-lockfile --backend=copyfile
       - name: Test npm propagation verifier offline
         run: bun test scripts/__tests__/npm-propagation.test.ts
       - name: Verify release version
@@ -54,11 +73,18 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: Saluana/or3-chat
-          ref: 2f34682144f8cef26f76248cebf2c62f4c1178f8
+          ref: ${{ env.OR3_CHAT_HOST_REF }}
           path: qualification-host
       - name: Install canonical host qualification dependencies
         working-directory: qualification-host
-        run: bun install --frozen-lockfile
+        run: bun install --frozen-lockfile --backend=copyfile
+      # Only main saves, so pull requests never evict each other's caches.
+      - name: Save Bun package cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bun_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ steps.bun_cache.outputs.cache-primary-key }}
       - name: Check complete provider types and canonical host integration
         run: |
           ln -s "$PWD/qualification-host" ../or3-chat
@@ -89,6 +115,7 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: qualify
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       id-token: write
@@ -114,6 +141,7 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: publish
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
