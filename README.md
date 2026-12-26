@@ -275,10 +275,13 @@ Ordered migrations create and evolve all tables:
   loading response text or execution data. Lease renewals alone leave it unchanged.
 
 - **040_agent_inbox** adds private grants, turns with alert state, and encrypted OAuth adapter records.
-  Only the better-sqlite3 sync provider registers inbox capability v1. The host keeps the trial off
-  outside the disposable fixture. User deletion removes inbox rows, membership removal revokes access,
+  Only the better-sqlite3 sync provider registers inbox capability v1. Dot trials require explicit host opt-in.
+  The host also uses encrypted, grant-bound issuer records for ChatGPT event subscriptions.
+  The issuer expiry sweep and revocation trigger remove those records. Grok remains fixture-only. User deletion removes inbox rows, membership removal revokes access,
   and disconnect keeps history. The host vault owns routine credentials. Include both SQLite and
-  the vault in coordinated backups. Text is readable by the server. The trial expires after 24 hours.
+  the vault in coordinated backups. Message text and sent attachments are readable by the server. OR3 stores compressed images
+  and extracted text with the question in the same turn. They share its retention and deletion rules.
+  The trial expires after 24 hours.
   Restoring a backup with OR3's own tools ends every connection in the same offline step as the
   history reset, and the host removes routine keys the restored database no longer knows. People
   connect their agents again. After any other kind of restore, call the store's `restore()` before
