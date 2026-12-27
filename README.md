@@ -4,6 +4,25 @@ SQLite sync and workspace store provider for OR3 Chat. Provides a lightweight, s
 
 Requires **Node.js 24.22.1 or newer on the 24.x line**, matching OR3 Chat. Development and CI pin **24.24.0** in `.node-version`.
 
+## Test the inbox with a matching OR3 Chat checkout
+
+The published SQLite pin in OR3 Chat predates the inbox. For local or CI tests,
+use the matching provider checkout with migration 041, `cancelSetup` and
+`museSignal`. From the host checkout, with the provider at `../or3-mcp-sqlite`, run
+
+```sh
+bun install --frozen-lockfile
+export OR3_PROJECT_SQLITE_SOURCE=../or3-mcp-sqlite
+(cd "$OR3_PROJECT_SQLITE_SOURCE" && bun install --frozen-lockfile && bun run build)
+bun run test server/mcp
+```
+
+With the same environment and an authenticated `better-sqlite3` sync profile,
+`bun run dev` rebuilds the provider. For a local SSR qualification build,
+run `bun run build --inbox-sqlite`. Ordinary builds keep the installed package.
+Use a disposable database. A database migrated to 041 cannot be reopened
+with the older provider. Keep a backup before switching versions.
+
 ## Release 0.0.40
 
 Requires an OR3 host with the agent inbox contract, `server/mcp/store.ts`: [Saluana/or3-chat commit `dcfeff1b6116a9cad93885bfdc7ed6413dd21dd0`](https://github.com/Saluana/or3-chat/commit/dcfeff1b6116a9cad93885bfdc7ed6413dd21dd0) or later. An older host cannot build with this version. Update OR3 and the provider together.
@@ -277,11 +296,23 @@ Ordered migrations create and evolve all tables:
 - **040_agent_inbox** adds private grants, turns with alert state, and encrypted OAuth adapter records.
   Only the better-sqlite3 sync provider registers inbox capability v1. Dot trials require explicit host opt-in.
   The host also uses encrypted, grant-bound issuer records for ChatGPT event subscriptions.
+  This store also holds encrypted one-time attachment tickets. The host checks the original turn
+  and grant before using `consumeIssuer` to claim a download. Renewal replaces the active ticket.
   The issuer expiry sweep and revocation trigger remove those records. Grok remains fixture-only. User deletion removes inbox rows, membership removal revokes access,
   and disconnect keeps history. The host vault owns routine credentials. Include both SQLite and
   the vault in coordinated backups. Message text and sent attachments are readable by the server. OR3 stores compressed images
   and extracted text with the question in the same turn. They share its retention and deletion rules.
-  The trial expires after 24 hours.
+  Muse grants last 30 days from approval or the last successful refresh. The host uses
+  `renewMuse` to advance the live grant, sealed OAuth grant and opt-in signal together.
+  `queuedMuse` checks the waiting request without fetching it or renewing access.
+  `museSignal` identifies queued messages and bounded recovery attempts for the host's wake signal.
+  `cancelSetup` removes an unfinished setup without deleting an active conversation.
+  The host uses the existing Muse signal poll time and Dot event subscription for delivery status.
+  A check-in does not fetch a message. Reply timestamps come from the saved turn.
+  Migration 041 records the first authenticated read per request in `mcp_reads`.
+  These records follow turn erasure and deletion. Older messages have no estimated read time.
+  `replyOnce` distinguishes new answers from retries and late answers so only a fresh reply
+  can hold a worker for a follow-up. Other trial grants expire after 24 hours.
   Restoring a backup with OR3's own tools ends every connection in the same offline step as the
   history reset, and the host removes routine keys the restored database no longer knows. People
   connect their agents again. After any other kind of restore, call the store's `restore()` before

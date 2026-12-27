@@ -9,7 +9,8 @@ type Grant = Owner & {
 };
 type Row = {
     request: string; client: string; question: string; position: number; changed: number; created: number;
-    state: 'queued' | 'fetched' | 'stopped' | 'replied'; stopped: number | null;
+    read_at: number | null; state: 'queued' | 'fetched' | 'stopped' | 'replied'; stopped: number | null;
+    due: number | null; attempt: number;
     answer: string | null; answered: number; receipt: string;
     alert: 'none' | 'waiting' | 'accepted' | 'failed' | 'uncertain';
 };
@@ -23,10 +24,25 @@ function turn(row: Row) {
     return {
         requestId: row.request, clientId: row.client, text: row.question, order: row.position,
         createdAt: row.created, alert: row.alert, state: row.state,
+        ...(row.read_at == null ? {} : { readAt: row.read_at }),
         ...(row.answer === null ? {} : { reply: { text: row.answer, at: row.answered, late: row.stopped !== null } }),
     };
 }
 function fail(code: string): never { throw new Error(code); }
+
+const recoveryInterval = 15 * 60_000;
+// A marker is stable across polls but rotates twice if a worker dies before
+// pickup. A fetched turn gets its own recovery window starting at first read.
+function wakeRound(row: Pick<Row, 'state' | 'created' | 'read_at' | 'due' | 'attempt'>, now: number) {
+    const fetched = row.state === 'fetched';
+    const start = fetched ? row.read_at ?? row.created : row.created;
+    const round = Math.min(2, Math.floor((now - start) / recoveryInterval));
+    if (!fetched) return Math.max(0, round);
+    // Before recovery support, fetched turns had no deadline and their
+    // attempt count belonged to the original delivery notification.
+    if (round <= 0 || (row.due !== null && (now < row.due || round <= row.attempt))) return;
+    return round;
+}
 
 // All read/modify/write operations take the SQLite writer lock before reading.
 export function createInboxStore(db: SqliteRawDatabase = getRawDb()) {
@@ -46,9 +62,9 @@ export function createInboxStore(db: SqliteRawDatabase = getRawDb()) {
         return requireGrant(id).sequence;
     }
     const lookup = (id: string, client: string) =>
-        one<Row>('SELECT * FROM mcp_turns WHERE agent=? AND client=?', id, client);
+        one<Row>('SELECT * FROM mcp_turns LEFT JOIN mcp_reads USING(request) WHERE agent=? AND client=?', id, client);
     const byRequest = (id: string, request: string) =>
-        one<Row>('SELECT * FROM mcp_turns WHERE agent=? AND request=? AND question IS NOT NULL', id, request) ?? fail('missing');
+        one<Row>('SELECT * FROM mcp_turns LEFT JOIN mcp_reads USING(request) WHERE agent=? AND request=? AND question IS NOT NULL', id, request) ?? fail('missing');
     function insert(g: Grant, client: string, text: string) {
         const n = next(g.id);
         const request = crypto.randomUUID();
@@ -95,7 +111,7 @@ export function createInboxStore(db: SqliteRawDatabase = getRawDb()) {
                 const g = requireGrant(id);
                 if (g.expires <= Date.now()) fail('expired');
                 if (g.status !== 'confirm' || g.challenge !== challenge) fail('denied');
-                run("UPDATE mcp_grants SET status='testing',expires=? WHERE id=?", g.created + 86400000, id);
+                run("UPDATE mcp_grants SET status='testing',expires=? WHERE id=?", g.created + (g.binding?.startsWith('muse:') ? 30 : 1) * 86400000, id);
                 insert(g, crypto.randomUUID(), challenge);
                 return requireGrant(id);
             });
@@ -111,9 +127,25 @@ export function createInboxStore(db: SqliteRawDatabase = getRawDb()) {
             return atomic(() => {
                 const g = live(id);
                 run('UPDATE mcp_grants SET ready=1 WHERE id=?', id);
-                if (g.status === 'testing') run(`UPDATE mcp_turns SET alert='waiting',due=?,changed=?,attempt=0
-                    WHERE agent=? AND state='queued' AND alert IN ('none','failed')`, Date.now(), next(id), id);
+                // Only unattempted notifications can resume on subscription.
+                // A failed setup test can also be retried when its routine changes.
+                const pending = one<Row>("SELECT alert FROM mcp_turns WHERE agent=? AND state='queued'", id);
+                if (pending?.alert === 'none' || (g.status === 'testing' && pending?.alert === 'failed'))
+                    run(`UPDATE mcp_turns SET alert='waiting',due=?,changed=?,attempt=CASE WHEN alert='failed' THEN 0 ELSE attempt END
+                        WHERE agent=? AND state='queued'`, Date.now(), next(id), id);
                 return requireGrant(id);
+            });
+        },
+        cancelSetup(id: string, hasVaultRoutine = false) {
+            atomic(() => {
+                const g = requireGrant(id);
+                if (!['pending', 'confirm', 'testing'].includes(g.status)) fail('conflict');
+                revoke(id);
+                // A simulated routine may hold an external key. Keep its
+                // revoked grant until the caller has removed that key.
+                if (hasVaultRoutine) return;
+                run('DELETE FROM mcp_turns WHERE agent=?', id);
+                run('DELETE FROM mcp_grants WHERE id=?', id);
             });
         },
         send(id: string, client: string, text: string) {
@@ -130,22 +162,37 @@ export function createInboxStore(db: SqliteRawDatabase = getRawDb()) {
             const row = lookup(id, client);
             return row?.question ? turn(row) : undefined;
         },
-        read(id: string) {
+        read(id: string, queuedOnly = false) {
             return atomic(() => {
                 const g = live(id);
                 if (g.ready !== 1) return;
-                const row = one<Row>("SELECT * FROM mcp_turns WHERE agent=? AND state IN ('queued','fetched')", id);
-                if (!row) return;
-                if (row.state === 'queued') run(`UPDATE mcp_turns SET state='fetched',changed=?,due=NULL,
-                    alert=CASE WHEN alert='waiting' THEN 'none' ELSE alert END WHERE request=?`, next(id), row.request);
+                const row = one<Row>("SELECT * FROM mcp_turns LEFT JOIN mcp_reads USING(request) WHERE agent=? AND state IN ('queued','fetched')", id);
+                if (!row || (queuedOnly && row.state !== 'queued')) return;
+                const now = Date.now();
+                const muse = g.binding?.startsWith('muse:');
+                if (row.state === 'queued') {
+                    run('INSERT INTO mcp_reads(request,read_at) VALUES(?,?)', row.request, now);
+                    run(`UPDATE mcp_turns SET state='fetched',changed=?,due=?,attempt=?,
+                        alert=CASE WHEN alert='waiting' THEN 'none' ELSE alert END WHERE request=?`,
+                    next(id), muse ? now + recoveryInterval : null, muse ? 0 : row.attempt, row.request);
+                } else if (muse) {
+                    // Only an authenticated pickup advances recovery. A signal
+                    // poll cannot hide the message or change its read receipt.
+                    const round = wakeRound(row, now);
+                    if (round) run('UPDATE mcp_turns SET attempt=?,due=? WHERE request=?',
+                        round, now + recoveryInterval, row.request);
+                }
                 return turn(byRequest(id, row.request));
             });
         },
         reply(id: string, request: string, text: string) {
+            return this.replyOnce(id, request, text).receipt;
+        },
+        replyOnce(id: string, request: string, text: string) {
             return atomic(() => {
                 const g = live(id);
                 const row = byRequest(id, request);
-                if (row.answer !== null) return row.answer === text ? row.receipt : fail('conflict');
+                if (row.answer !== null) return row.answer === text ? { receipt: row.receipt, fresh: false } : fail('conflict');
                 if (row.state !== 'fetched' && row.state !== 'stopped') fail('denied');
                 if (g.status === 'testing') {
                     if (g.challenge !== text || row.question !== text) fail('denied');
@@ -154,7 +201,7 @@ export function createInboxStore(db: SqliteRawDatabase = getRawDb()) {
                 const receipt = crypto.randomUUID();
                 run(`UPDATE mcp_turns SET state='replied',answer=?,answered=?,receipt=?,changed=?
                     WHERE request=? AND answer IS NULL`, text, Date.now(), receipt, next(id), request);
-                return receipt;
+                return { receipt, fresh: row.stopped === null };
             });
         },
         stop(id: string, request: string) {
@@ -190,7 +237,7 @@ export function createInboxStore(db: SqliteRawDatabase = getRawDb()) {
                 if ((after || before) && (agent !== id || Number(epoch) !== g.epoch || !Number.isSafeInteger(n) || n < 0 || n > g.sequence))
                     return { turns: [], reset: true, more: false, cursor: cursor(g.sequence) };
                 const order = after ? 'changed>? ORDER BY changed' : 'position<? ORDER BY position DESC';
-                const rows = db.prepare('SELECT * FROM mcp_turns WHERE agent=? AND question IS NOT NULL AND ' + order + ' LIMIT 26')
+                const rows = db.prepare('SELECT * FROM mcp_turns LEFT JOIN mcp_reads USING(request) WHERE agent=? AND question IS NOT NULL AND ' + order + ' LIMIT 26')
                     .all(id, after || before ? n : g.sequence + 1) as Row[];
                 const more = rows.length > 25;
                 if (more) rows.pop();
@@ -211,13 +258,50 @@ export function createInboxStore(db: SqliteRawDatabase = getRawDb()) {
                 return a;
             });
         },
-        finish(a: Alert, outcome: 'accepted' | 'failed' | 'uncertain') {
+        finish(a: Alert, outcome: 'accepted' | 'failed' | 'uncertain' | 'deferred') {
             atomic(() => {
                 if (!pending(a)) return;
                 live(a.id);
+                if (outcome === 'deferred') {
+                    // The subscription disappeared before the POST. A renewal
+                    // may already have completed while this claim was in flight.
+                    const now = Date.now();
+                    const resumed = one("SELECT 1 FROM mcp_issuer WHERE kind='DotEvent' AND id=? AND expires>?", a.id, now);
+                    run('UPDATE mcp_turns SET alert=?,due=?,changed=? WHERE request=?',
+                        resumed ? 'waiting' : 'none', resumed ? now : null, next(a.id), a.request);
+                    return;
+                }
                 const retry = outcome === 'failed' && a.attempt < 3;
                 run('UPDATE mcp_turns SET alert=?,due=?,changed=? WHERE request=?',
                     retry ? 'waiting' : outcome, retry ? Date.now() + 10000 * a.attempt : null, next(a.id), a.request);
+            });
+        },
+        queuedMuse(id: string) {
+            return one<{request: string}>("SELECT request FROM mcp_turns WHERE agent=? AND state='queued'", id)?.request;
+        },
+        museSignal(id: string) {
+            const now = Date.now();
+            const row = one<Row>(`SELECT request, state, mcp_turns.created, read_at, due, attempt
+                FROM mcp_turns LEFT JOIN mcp_reads USING(request) JOIN mcp_grants g ON g.id=agent
+                WHERE agent=? AND state IN ('queued','fetched') AND g.status='active'
+                AND g.expires>? AND g.binding LIKE 'muse:%'`, id, now);
+            if (!row) return;
+            const round = wakeRound(row, now);
+            if (round === undefined) return;
+            return round ? `${row.request}:${row.state}:${round}` : row.request;
+        },
+        // Rotate both deadlines together. Neither a detector poll nor a stale token can revive access.
+        renewMuse(binding: string, owner: string, expires: number, key: string, payload: string) {
+            atomic(() => {
+                const now = Date.now();
+                if (!binding.startsWith('muse:') || expires <= now ||
+                    !run(`UPDATE mcp_grants SET expires=? WHERE binding=? AND owner=? AND expires>?
+                          AND status IN ('testing','active')`, expires, binding, owner, now) ||
+                    !run(`UPDATE mcp_issuer SET expires=?,payload=? WHERE kind='Grant' AND id=?
+                          AND binding=? AND owner=? AND expires>?`, expires, payload, key, binding, owner, now))
+                    fail('denied');
+                run(`UPDATE mcp_issuer SET expires=? WHERE kind='MuseSignal' AND binding=? AND owner=? AND expires>?`,
+                    expires, binding, owner, now);
             });
         },
         saveIssuer(r: IssuerRecord) {

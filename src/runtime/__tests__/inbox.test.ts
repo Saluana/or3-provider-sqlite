@@ -174,3 +174,154 @@ it('remembers an interrupted first vault write without letting an agent read ear
     s.cleaned(id);
     expect(s.maintain(2)).toEqual([]);
 });
+
+it('timestamps only the first authenticated read and never continues a duplicate reply', async () => {
+    const store = await open();
+    const id = activate(store, 'muse:one');
+    vi.useFakeTimers();
+    const sent = store.send(id, 'first', 'hello');
+    expect(store.queuedMuse(id)).toBe(sent.requestId);
+    expect(store.status(id, 'first')?.readAt).toBeUndefined();
+    vi.advanceTimersByTime(4000);
+    const readAt = Date.now();
+    expect(store.read(id, true)?.readAt).toBe(readAt);
+    vi.advanceTimersByTime(2000);
+    expect(store.read(id, true)).toBeUndefined();
+    expect(store.read(id)?.readAt).toBe(readAt);
+    const saved = store.replyOnce(id, sent.requestId, 'hi');
+    expect(saved.fresh).toBe(true);
+    expect(store.replyOnce(id, sent.requestId, 'hi')).toEqual({ receipt: saved.receipt, fresh: false });
+    expect(store.page(id).turns.at(-1)?.readAt).toBe(readAt);
+    store.erase(id);
+    expect(getRawDb().prepare('SELECT * FROM mcp_reads').all()).toHaveLength(0);
+});
+
+it('cancels only unfinished setup and preserves an activated or disconnected chat', async () => {
+    const s = await open();
+    const pending = s.invite(owner, 'name', 'pending', 1);
+    s.cancelSetup(pending.id);
+    expect(s.get(pending.id)).toBeUndefined();
+    const testing = s.invite(owner, 'name', 'testing', 1);
+    s.pair(owner, 'testing', 'muse:test', 'challenge', 1);
+    s.confirm(testing.id, 'challenge');
+    s.routine(testing.id);
+    s.saveIssuer({ kind: 'Grant', owner: owner.owner, id: 'test', uid: null, binding: 'muse:test',
+        expires: Date.now() + 60000, payload: 'temporary' });
+    const request = s.read(testing.id)!.requestId;
+    s.cancelSetup(testing.id);
+    expect(s.get(testing.id)).toBeUndefined();
+    expect(s.findIssuer('Grant', 'test')).toBeUndefined();
+    expect(() => s.reply(testing.id, request, 'challenge')).toThrow('missing');
+    expect(getRawDb().prepare('SELECT * FROM mcp_reads').all()).toHaveLength(0);
+
+    const active = activate(s);
+    s.send(active, 'kept', 'question');
+    expect(() => s.cancelSetup(active)).toThrow('conflict');
+    expect(s.get(active)?.status).toBe('active');
+    s.revoke(active);
+    s.cleaned(active);
+    expect(() => s.cancelSetup(active)).toThrow('conflict');
+    expect(s.status(active, 'kept')?.text).toBe('question');
+
+    const routine = s.invite(owner, 'name', 'fixture', 1);
+    s.pair(owner, 'fixture', 'other', 'challenge', 1);
+    s.confirm(routine.id, 'challenge');
+    s.reserveRoutine(routine.id);
+    s.cancelSetup(routine.id, true);
+    expect(s.maintain(1).map(g => g.id)).toEqual([routine.id]);
+    s.cleaned(routine.id);
+    s.erase(routine.id);
+    expect(s.get(routine.id)).toBeUndefined();
+});
+
+it('resumes definitely unsent Dot events once without replaying uncertain or accepted deliveries', async () => {
+    const s = await open();
+    const id = activate(s);
+    const sent = s.send(id, 'client', 'question');
+    const first = s.claim()!;
+    s.finish(first, 'deferred');
+    expect(s.claim()).toBeUndefined();
+    s.routine(id);
+    const again = s.claim()!;
+    expect(again.request).toBe(sent.requestId);
+    expect(again.attempt).toBeGreaterThan(first.attempt);
+    s.finish(first, 'deferred');
+    s.routine(id);
+    expect(s.claim()).toBeUndefined();
+    s.finish(again, 'uncertain');
+    s.routine(id);
+    expect(s.claim()).toBeUndefined();
+    s.stop(id, sent.requestId);
+
+    const next = s.send(id, 'next', 'question');
+    const race = s.claim()!;
+    s.saveIssuer({ kind: 'DotEvent', id, owner: owner.owner, uid: null, binding: 'one',
+        expires: Date.now() + 60000, payload: 'renewed' });
+    s.routine(id);
+    s.finish(race, 'deferred');
+    const recovered = s.claim()!;
+    expect(recovered.request).toBe(next.requestId);
+    s.finish(recovered, 'accepted');
+    s.routine(id);
+    expect(s.claim()).toBeUndefined();
+    s.stop(id, next.requestId);
+
+    const stopped = s.send(id, 'stopped', 'question');
+    const claim = s.claim()!;
+    s.stop(id, stopped.requestId);
+    s.finish(claim, 'deferred');
+    s.routine(id);
+    expect(s.claim()).toBeUndefined();
+});
+
+it('rotates missed Muse wakeups, recovers stalled pickups twice and keeps the original read time and request', async () => {
+    const s = await open();
+    const id = activate(s, 'muse:test');
+    vi.useFakeTimers();
+    const interval = 15 * 60_000;
+    const sent = s.send(id, 'first', 'message');
+    expect(s.museSignal(id)).toBe(sent.requestId);
+    vi.advanceTimersByTime(interval);
+    const firstWake = s.museSignal(id);
+    expect(firstWake).toBeTruthy();
+    expect(firstWake).not.toBe(sent.requestId);
+    expect(s.museSignal(id)).toBe(firstWake);
+    vi.advanceTimersByTime(interval);
+    const lastWake = s.museSignal(id);
+    expect(lastWake).not.toBe(firstWake);
+    vi.advanceTimersByTime(interval);
+    expect(s.museSignal(id)).toBe(lastWake);
+    expect(s.status(id, 'first')?.readAt).toBeUndefined();
+
+    const firstRead = s.read(id, true)!;
+    expect(s.museSignal(id)).toBeUndefined();
+    vi.advanceTimersByTime(interval - 1);
+    expect(s.museSignal(id)).toBeUndefined();
+    vi.advanceTimersByTime(1);
+    const stale = s.museSignal(id);
+    expect(stale).toBeTruthy();
+    expect(stale).not.toBe(lastWake);
+    expect(s.queuedMuse(id)).toBeUndefined();
+    expect(s.read(id, true)).toBeUndefined();
+    expect(s.read(id)).toEqual(firstRead);
+    expect(s.museSignal(id)).toBeUndefined();
+    vi.advanceTimersByTime(interval);
+    expect(s.museSignal(id)).toBeTruthy();
+    expect(s.museSignal(id)).not.toBe(stale);
+    expect(s.read(id)).toEqual(firstRead);
+    vi.advanceTimersByTime(interval * 4);
+    expect(s.museSignal(id)).toBeUndefined();
+    const receipt = s.replyOnce(id, firstRead.requestId, 'ok');
+    expect(s.replyOnce(id, firstRead.requestId, 'ok')).toEqual({ receipt: receipt.receipt, fresh: false });
+    expect(s.status(id, 'first')?.readAt).toBe(firstRead.readAt);
+
+    const second = s.send(id, 'second', 'next');
+    s.read(id);
+    vi.advanceTimersByTime(interval);
+    expect(s.museSignal(id)).toBeTruthy();
+    s.stop(id, second.requestId);
+    expect(s.museSignal(id)).toBeUndefined();
+    s.send(id, 'third', 'next');
+    vi.setSystemTime(s.get(id)!.expires);
+    expect(s.museSignal(id)).toBeUndefined();
+});
