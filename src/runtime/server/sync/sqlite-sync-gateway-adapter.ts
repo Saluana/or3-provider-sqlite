@@ -1273,13 +1273,19 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                     || !Number.isSafeInteger(value[1]) || typeof value[2] !== 'string' || typeof value[3] !== 'string') throw new Error('Invalid canonical history cursor');
                 after = [value[1] as number, value[2], value[3]];
             }
+            const thread = `workspace_id = ? AND json_extract(data_json, '$.thread_id') = ?`;
+            const beyond = `(json_extract(data_json, '$.index'), COALESCE(json_extract(data_json, '$.order_key'), ''), id)
+                ${seek?.backward ? '<' : '>'} (?, ?, ?)`;
             const rows = raw.prepare(`SELECT id, data_json, clock, deleted FROM s_messages
-                WHERE workspace_id = ? AND json_extract(data_json, '$.thread_id') = ?
-                ${after ? `AND (json_extract(data_json, '$.index'), COALESCE(json_extract(data_json, '$.order_key'), ''), id) ${seek?.backward ? '<' : '>'} (?, ?, ?)` : ''}
+                WHERE ${thread} ${after ? `AND ${beyond}` : ''}
                 ORDER BY json_extract(data_json, '$.index') ${seek?.backward ? 'DESC' : 'ASC'}, COALESCE(json_extract(data_json, '$.order_key'), '') ${seek?.backward ? 'DESC' : 'ASC'}, id ${seek?.backward ? 'DESC' : 'ASC'} LIMIT ?`)
                 .all(actor.workspaceId, query.thread_id, ...(after ?? []), query.limit) as StoredRow[];
             const messages = rows.map(parse); const last = messages.at(-1);
-            return { status: 'ok' as const, revision, messages, next_cursor: messages.length === query.limit && last
+            // Probe just the ordering key, without loading another message or encoding a cursor at EOF.
+            const more = messages.length === query.limit && last &&
+                raw.prepare(`SELECT 1 FROM s_messages WHERE ${thread} AND ${beyond} LIMIT 1`)
+                    .get(actor.workspaceId, query.thread_id, last.index, last.order_key ?? '', last.id);
+            return { status: 'ok' as const, revision, messages, next_cursor: more && last
                 ? seek ? encodeCanonicalChatSeek({ ...seek, key: [Number(last.index), String(last.order_key ?? ''), last.id] })
                     : JSON.stringify([query.thread_id, last.index, last.order_key ?? '', last.id]) : undefined };
         })());

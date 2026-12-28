@@ -172,6 +172,25 @@ describe('SqliteSyncGatewayAdapter', () => {
             .resolves.toMatchObject({ status: 'ok', messages: [] });
     });
 
+    it('ends an exactly full chat page without encoding a redundant continuation', async () => {
+        const raw = getRawDb();
+        raw.prepare('INSERT INTO workspaces (id, name, owner_user_id) VALUES (?, ?, ?)').run(WORKSPACE_ID, 'Messages', 'owner');
+        raw.prepare('INSERT INTO workspace_members (id, workspace_id, user_id, role) VALUES (?, ?, ?, ?)').run('owner-member', WORKSPACE_ID, 'owner', 'owner');
+        const actor = { userId: 'owner', workspaceId: WORKSPACE_ID };
+        const query = { kind: 'thread_page' as const, thread_id: 'thread', limit: 1 };
+        await adapter.push(stubEvent, { ...makeBatch(['a', 'b'].map(id => makeOp({
+            tableName: 'messages', pk: id, payload: { id, thread_id: 'thread', index: 1, order_key: id === 'a' ? 'x'.repeat(2048) : 'y' },
+        }))), historyIncarnation: await readHistoryIncarnation() });
+        const { encodeCanonicalChatSeek } = await import('~~/shared/chat/history-reader');
+        const first = await adapter.readChatHistory(actor, { ...query,
+            cursor: encodeCanonicalChatSeek({ thread_id: query.thread_id, backward: true }) });
+        expect(first.messages?.map(row => row.id)).toEqual(['b']);
+        expect(first.next_cursor).toBeTruthy();
+        const last = await adapter.readChatHistory(actor, { ...query, cursor: first.next_cursor });
+        expect(last.messages?.map(row => row.id)).toEqual(['a']);
+        expect(last.next_cursor).toBeUndefined();
+    });
+
     it('reads a delete-before-put placeholder beside a live canonical sibling', async () => {
         const raw = getRawDb();
         raw.prepare('INSERT INTO workspaces (id, name, owner_user_id) VALUES (?, ?, ?)').run(WORKSPACE_ID, 'Messages', 'owner');
