@@ -30,18 +30,33 @@ function turn(row: Row) {
 }
 function fail(code: string): never { throw new Error(code); }
 
-const recoveryInterval = 15 * 60_000;
-// A marker is stable across polls but rotates twice if a worker dies before
-// pickup. A fetched turn gets its own recovery window starting at first read.
-function wakeRound(row: Pick<Row, 'state' | 'created' | 'read_at' | 'due' | 'attempt'>, now: number) {
-    const fetched = row.state === 'fetched';
-    const start = fetched ? row.read_at ?? row.created : row.created;
-    const round = Math.min(2, Math.floor((now - start) / recoveryInterval));
-    if (!fetched) return Math.max(0, round);
-    // Before recovery support, fetched turns had no deadline and their
-    // attempt count belonged to the original delivery notification.
-    if (round <= 0 || (row.due !== null && (now < row.due || round <= row.attempt))) return;
-    return round;
+const unreadInterval = 3 * 60_000;
+const replyInterval = 5 * 60_000;
+const maxRecoveries = 2;
+type Pending = Pick<Row, 'request' | 'state' | 'created' | 'read_at' | 'due' | 'attempt' | 'alert'>;
+
+// Reuse the notification deadline only after the push alert is retired.
+// Older fetched turns have no deadline and may still have a push attempt count.
+function recovery(row: Pending, now: number) {
+    const requestId = row.request;
+    if (row.state === 'queued') {
+        const start = row.alert === 'none' && row.due !== null ? row.due : row.created;
+        const round = Math.max(0, Math.min(maxRecoveries, Math.floor((now - start) / unreadInterval)));
+        const stable = start === row.created ? requestId : `${requestId}:retry:${start}`;
+        return {
+            requestId, delayedAt: start + unreadInterval, retryAt: start + (maxRecoveries + 1) * unreadInterval,
+            primary: round ? `${stable}:queued:${round}` : stable, backup: stable,
+        };
+    }
+    const due = row.due ?? (row.read_at ?? row.created) + replyInterval;
+    const attempts = row.due === null ? 0 : row.attempt;
+    // A detector that was offline for an hour still gets both pickup attempts.
+    const available = attempts < maxRecoveries;
+    const marker = available && now >= due ? `${requestId}:fetched:${due}` : undefined;
+    return {
+        requestId, delayedAt: due, retryAt: available ? due + unreadInterval : due,
+        primary: marker, backup: marker,
+    };
 }
 
 // All read/modify/write operations take the SQLite writer lock before reading.
@@ -81,6 +96,38 @@ export function createInboxStore(db: SqliteRawDatabase = getRawDb()) {
     function pending(a: Alert) {
         return !!one(`SELECT 1 FROM mcp_turns WHERE agent=? AND request=? AND state='queued'
             AND alert='uncertain' AND attempt=?`, a.id, a.request, a.attempt);
+    }
+    function musePending(id: string, now: number) {
+        // Never start another worker for a turn with tool activity. A lost
+        // acknowledgement or a pending approval must not repeat an action.
+        const row = one<Pending>(`SELECT t.request,t.state,t.created,read_at,t.due,t.attempt,t.alert
+            FROM mcp_turns t LEFT JOIN mcp_reads USING(request) JOIN mcp_grants g ON g.id=t.agent
+            WHERE t.agent=? AND t.state IN ('queued','fetched') AND g.status='active'
+            AND g.expires>? AND g.binding LIKE 'muse:%'
+            AND NOT EXISTS (SELECT 1 FROM mcp_tool_calls c WHERE c.request=t.request)`, id, now);
+        return row && recovery(row, now);
+    }
+    function read(id: string, mode: 'normal' | 'queued' | 'automatic') {
+        return atomic(() => {
+            const g = live(id);
+            if (g.ready !== 1) return;
+            const now = Date.now();
+            if (mode === 'automatic' && !musePending(id, now)?.primary) return;
+            const row = one<Row>("SELECT * FROM mcp_turns LEFT JOIN mcp_reads USING(request) WHERE agent=? AND state IN ('queued','fetched')", id);
+            if (!row || (mode === 'queued' && row.state !== 'queued')) return;
+            const muse = g.binding?.startsWith('muse:');
+            if (row.state === 'queued') {
+                run('INSERT INTO mcp_reads(request,read_at) VALUES(?,?)', row.request, now);
+                run(`UPDATE mcp_turns SET state='fetched',changed=?,due=?,attempt=?,
+                    alert=CASE WHEN alert='waiting' THEN 'none' ELSE alert END WHERE request=?`,
+                next(id), muse ? now + replyInterval : null, muse ? 0 : row.attempt, row.request);
+            } else if (muse && recovery(row, now).primary) {
+                // Count authenticated pickups, never elapsed intervals or signal GETs.
+                run('UPDATE mcp_turns SET attempt=?,due=?,changed=? WHERE request=?',
+                    row.due === null ? 1 : row.attempt + 1, now + replyInterval, next(id), row.request);
+            }
+            return turn(byRequest(id, row.request));
+        });
     }
     return {
         version: 1 as const, get, revoke, pending,
@@ -187,27 +234,10 @@ export function createInboxStore(db: SqliteRawDatabase = getRawDb()) {
             return row?.question ? turn(row) : undefined;
         },
         read(id: string, queuedOnly = false) {
-            return atomic(() => {
-                const g = live(id);
-                if (g.ready !== 1) return;
-                const row = one<Row>("SELECT * FROM mcp_turns LEFT JOIN mcp_reads USING(request) WHERE agent=? AND state IN ('queued','fetched')", id);
-                if (!row || (queuedOnly && row.state !== 'queued')) return;
-                const now = Date.now();
-                const muse = g.binding?.startsWith('muse:');
-                if (row.state === 'queued') {
-                    run('INSERT INTO mcp_reads(request,read_at) VALUES(?,?)', row.request, now);
-                    run(`UPDATE mcp_turns SET state='fetched',changed=?,due=?,attempt=?,
-                        alert=CASE WHEN alert='waiting' THEN 'none' ELSE alert END WHERE request=?`,
-                    next(id), muse ? now + recoveryInterval : null, muse ? 0 : row.attempt, row.request);
-                } else if (muse) {
-                    // Only an authenticated pickup advances recovery. A signal
-                    // poll cannot hide the message or change its read receipt.
-                    const round = wakeRound(row, now);
-                    if (round) run('UPDATE mcp_turns SET attempt=?,due=? WHERE request=?',
-                        round, now + recoveryInterval, row.request);
-                }
-                return turn(byRequest(id, row.request));
-            });
+            return read(id, queuedOnly ? 'queued' : 'normal');
+        },
+        claimMuse(id: string) {
+            return read(id, 'automatic');
         },
         reply(id: string, request: string, text: string) {
             return this.replyOnce(id, request, text).receipt;
@@ -303,16 +333,30 @@ export function createInboxStore(db: SqliteRawDatabase = getRawDb()) {
         queuedMuse(id: string) {
             return one<{request: string}>("SELECT request FROM mcp_turns WHERE agent=? AND state='queued'", id)?.request;
         },
-        museSignal(id: string) {
+        museSignal(id: string, backup = false) {
+            const pending = musePending(id, Date.now());
+            return backup ? pending?.backup : pending?.primary;
+        },
+        museRecovery(id: string) {
             const now = Date.now();
-            const row = one<Row>(`SELECT request, state, mcp_turns.created, read_at, due, attempt
-                FROM mcp_turns LEFT JOIN mcp_reads USING(request) JOIN mcp_grants g ON g.id=agent
-                WHERE agent=? AND state IN ('queued','fetched') AND g.status='active'
-                AND g.expires>? AND g.binding LIKE 'muse:%'`, id, now);
-            if (!row) return;
-            const round = wakeRound(row, now);
-            if (round === undefined) return;
-            return round ? `${row.request}:${row.state}:${round}` : row.request;
+            const pending = musePending(id, now);
+            if (!pending || now < pending.delayedAt) return;
+            return { requestId: pending.requestId, stalled: now >= pending.retryAt };
+        },
+        retryMuse(id: string, request: string) {
+            atomic(() => {
+                const g = live(id);
+                if (g.status !== 'active' || !g.binding?.startsWith('muse:')) fail('denied');
+                const now = Date.now();
+                const pending = musePending(id, now);
+                if (pending?.requestId !== request || now < pending.retryAt) fail('conflict');
+                // Restart unread signalling. Restore one pickup only if exhausted.
+                // Never requeue the text, reset the first read or resend an alert.
+                run(`UPDATE mcp_turns SET changed=?,due=?,alert='none',
+                    attempt=CASE WHEN state='queued' OR due IS NULL THEN 0 ELSE min(attempt,?) END
+                    WHERE request=? AND agent=?`,
+                next(id), now, maxRecoveries - 1, request, id);
+            });
         },
         // Rotate both deadlines together. Neither a detector poll nor a stale token can revive access.
         renewMuse(binding: string, owner: string, expires: number, key: string, payload: string) {

@@ -7,11 +7,11 @@ Requires **Node.js 24.22.1 or newer on the 24.x line**, matching OR3 Chat. Devel
 ## Test the inbox with a matching OR3 Chat checkout
 
 The published SQLite pin in OR3 Chat predates the inbox. For local or CI tests,
-use the matching provider checkout with migration 042 and `agentTools`. From the host checkout, with the provider at `../or3-mcp-sqlite`, run
+use a provider checkout with migration 042, `agentTools` and Muse recovery support. From the host checkout, adjust the example provider path and run
 
 ```sh
 bun install --frozen-lockfile
-export OR3_PROJECT_SQLITE_SOURCE=../or3-mcp-sqlite
+export OR3_PROJECT_SQLITE_SOURCE=../worktrees/or3-agent-tools-sqlite
 (cd "$OR3_PROJECT_SQLITE_SOURCE" && bun install --frozen-lockfile && bun run build)
 bun run test server/mcp
 ```
@@ -310,7 +310,16 @@ Ordered migrations create and evolve all tables:
   Muse grants last 30 days from approval or the last successful refresh. The host uses
   `renewMuse` to advance the live grant, sealed OAuth grant and opt-in signal together.
   `queuedMuse` checks the waiting request without fetching it or renewing access.
-  `museSignal` identifies queued messages and bounded recovery attempts for the host's wake signal.
+  `museSignal` rotates a queued primary marker after three and six minutes. The backup
+  marker stays stable while confirming the same unread message. `claimMuse` serializes
+  automatic pickups under the writer lock. Each pickup sets a five-minute deadline
+  for another attempt. Two automatic recovery pickups are allowed, even after a long outage.
+  `museRecovery` reports a delay, then a stall after nine minutes unread, three minutes
+  without pickup of a recovery signal, or five minutes after the final pickup.
+  `retryMuse` rechecks that stall under the lock and re-signals only the same request.
+  It preserves first read time, history and the single answer receipt. A turn with a
+  recorded tool call is excluded from recovery. These operations require migration
+  042 and reuse the existing notification deadline and attempt fields.
   `cancelSetup` removes an unfinished setup without deleting an active conversation.
   The host uses the existing Muse signal poll time and Dot event subscription for delivery status.
   A check-in does not fetch a message. Reply timestamps come from the saved turn.

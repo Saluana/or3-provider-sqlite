@@ -278,19 +278,24 @@ it('rotates missed Muse wakeups, recovers stalled pickups twice and keeps the or
     const s = await open();
     const id = activate(s, 'muse:test');
     vi.useFakeTimers();
-    const interval = 15 * 60_000;
+    const interval = 5 * 60_000;
+    const unread = 3 * 60_000;
     const sent = s.send(id, 'first', 'message');
     expect(s.museSignal(id)).toBe(sent.requestId);
-    vi.advanceTimersByTime(interval);
+    vi.advanceTimersByTime(unread);
+    expect(s.museSignal(id, true)).toBe(sent.requestId);
+    expect(s.museRecovery(id)).toEqual({ requestId: sent.requestId, stalled: false });
     const firstWake = s.museSignal(id);
     expect(firstWake).toBeTruthy();
     expect(firstWake).not.toBe(sent.requestId);
     expect(s.museSignal(id)).toBe(firstWake);
-    vi.advanceTimersByTime(interval);
+    vi.advanceTimersByTime(unread);
     const lastWake = s.museSignal(id);
     expect(lastWake).not.toBe(firstWake);
-    vi.advanceTimersByTime(interval);
+    vi.advanceTimersByTime(unread);
     expect(s.museSignal(id)).toBe(lastWake);
+    expect(s.museSignal(id, true)).toBe(sent.requestId);
+    expect(s.museRecovery(id)?.stalled).toBe(true);
     expect(s.status(id, 'first')?.readAt).toBeUndefined();
 
     const firstRead = s.read(id, true)!;
@@ -324,6 +329,102 @@ it('rotates missed Muse wakeups, recovers stalled pickups twice and keeps the or
     s.send(id, 'third', 'next');
     vi.setSystemTime(s.get(id)!.expires);
     expect(s.museSignal(id)).toBeUndefined();
+});
+
+it('claims a Muse turn once per deadline and preserves both retries after an offline interval', async () => {
+    const s = await open();
+    const id = activate(s, 'muse:slow');
+    vi.useFakeTimers();
+    const original = s.send(id, 'first', 'message');
+    const first = s.claimMuse(id)!;
+    expect(first.requestId).toBe(original.requestId);
+    expect(s.claimMuse(id)).toBeUndefined();
+    expect(s.read(id)).toEqual(first);
+    const minute = 60_000;
+    vi.advanceTimersByTime(31 * minute);
+    const signal = s.museSignal(id);
+    expect(signal).toBeTruthy();
+    expect(s.museSignal(id, true)).toBe(signal);
+    expect(s.claimMuse(id)).toEqual(first);
+    expect(s.claimMuse(id)).toBeUndefined();
+    expect(s.museRecovery(id)).toBeUndefined();
+    vi.advanceTimersByTime(5 * minute - 1);
+    expect(s.claimMuse(id)).toBeUndefined();
+    vi.advanceTimersByTime(1);
+    expect(s.museSignal(id)).not.toBe(signal);
+    expect(s.claimMuse(id)).toEqual(first);
+    vi.advanceTimersByTime(5 * minute);
+    expect(s.claimMuse(id)).toBeUndefined();
+    expect(s.museRecovery(id)).toEqual({ requestId: first.requestId, stalled: true });
+    s.retryMuse(id, first.requestId);
+    expect(() => s.retryMuse(id, first.requestId)).toThrow('conflict');
+    expect(s.claimMuse(id)).toEqual(first);
+    expect(s.claimMuse(id)).toBeUndefined();
+    vi.advanceTimersByTime(5 * minute);
+    expect(s.museSignal(id)).toBeUndefined();
+    expect(s.replyOnce(id, first.requestId, 'answer').fresh).toBe(true);
+    expect(() => s.retryMuse(id, first.requestId)).toThrow('conflict');
+    expect(s.status(id, 'first')?.readAt).toBe(first.readAt);
+});
+
+it('does not spend a pickup on a missed signal or owner retry and keeps the deadline across restart', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'muse-recovery-'));
+    const path = join(dir, 'trial.sqlite');
+    try {
+        let store = await open(path);
+        const id = activate(store, 'muse:offline');
+        vi.useFakeTimers({ toFake: ['Date'] });
+        const { requestId } = store.send(id, 'message', 'hello');
+        const first = store.claimMuse(id);
+        vi.setSystemTime(Date.now() + 8 * 60_000);
+        const marker = store.museSignal(id);
+        store.retryMuse(id, requestId);
+        expect(store.museSignal(id)).not.toBe(marker);
+        expect(store.claimMuse(id)).toEqual(first);
+        await destroySqliteDb();
+        store = await open(path);
+        vi.setSystemTime(Date.now() + 5 * 60_000 - 1);
+        expect(store.claimMuse(id)).toBeUndefined();
+        vi.setSystemTime(Date.now() + 1);
+        expect(store.claimMuse(id)).toEqual(first);
+        vi.setSystemTime(Date.now() + 5 * 60_000);
+        expect(store.claimMuse(id)).toBeUndefined();
+        expect(store.museRecovery(id)?.stalled).toBe(true);
+    } finally { await destroySqliteDb(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it('rearms only the overdue request, keeps a stable backup marker and protects tool work', async () => {
+    const s = await open();
+    const id = activate(s, 'muse:retry');
+    const other = activate(s, 'dot');
+    vi.useFakeTimers();
+    const { requestId } = s.send(id, 'first', 'message');
+    const marker = s.museSignal(id, true);
+    vi.advanceTimersByTime(9 * 60_000 - 1);
+    expect(() => s.retryMuse(id, requestId)).toThrow('conflict');
+    vi.advanceTimersByTime(1);
+    expect(() => s.retryMuse(other, requestId)).toThrow('denied');
+    expect(() => s.retryMuse(id, 'wrong')).toThrow('conflict');
+    expect(s.museSignal(id, true)).toBe(marker);
+    s.retryMuse(id, requestId);
+    expect(s.museSignal(id, true)).not.toBe(marker);
+    expect(s.museRecovery(id)).toBeUndefined();
+    expect(() => s.retryMuse(id, requestId)).toThrow('conflict');
+    expect(s.claimMuse(id)?.requestId).toBe(requestId);
+    s.agentTools(id, requestId, () => ({ value: true, calls: '[{"state":"pending"}]' }));
+    vi.advanceTimersByTime(60 * 60_000);
+    expect(s.museRecovery(id)).toBeUndefined();
+    expect(s.museSignal(id)).toBeUndefined();
+    expect(s.claimMuse(id)).toBeUndefined();
+    expect(() => s.retryMuse(id, requestId)).toThrow('conflict');
+    s.stop(id, requestId);
+    expect(() => s.retryMuse(id, requestId)).toThrow('conflict');
+    const next = s.send(id, 'second', 'new');
+    vi.advanceTimersByTime(10 * 60_000);
+    expect(() => s.retryMuse(id, requestId)).toThrow('conflict');
+    expect(s.claimMuse(id)?.requestId).toBe(next.requestId);
+    s.revoke(id);
+    expect(() => s.retryMuse(id, next.requestId)).toThrow('denied');
 });
 
 it('isolates tool state to an active grant and a fetched turn and forgets results on stop', async () => {
