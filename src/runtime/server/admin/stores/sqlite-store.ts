@@ -40,6 +40,11 @@ function escapeLike(value: string): string {
     return value.replace(/[\\%_]/g, (character) => `\\${character}`);
 }
 
+function userMatches(query: string) {
+    const pattern = `%${escapeLike(query)}%`;
+    return sql<boolean>`(email LIKE ${pattern} ESCAPE '\\' OR display_name LIKE ${pattern} ESCAPE '\\' OR id LIKE ${pattern} ESCAPE '\\')`;
+}
+
 function encodeCursor(createdAt: number, id: string): string {
     return Buffer.from(JSON.stringify([createdAt, id])).toString('base64url');
 }
@@ -388,19 +393,11 @@ class SqliteWorkspaceAccessStore implements WorkspaceAccessStore {
         }
 
         if (search) {
-            const pattern = `%${search}%`;
-            totalQuery = totalQuery.where((eb) =>
-                eb.or([
-                    eb('workspaces.name', 'like', pattern),
-                    eb('workspaces.description', 'like', pattern),
-                ])
-            );
-            itemsQuery = itemsQuery.where((eb) =>
-                eb.or([
-                    eb('workspaces.name', 'like', pattern),
-                    eb('workspaces.description', 'like', pattern),
-                ])
-            );
+            const pattern = `%${escapeLike(search)}%`;
+            const matches = sql<boolean>`(workspaces.name LIKE ${pattern} ESCAPE '\\'
+                OR workspaces.description LIKE ${pattern} ESCAPE '\\')`;
+            totalQuery = totalQuery.where(matches);
+            itemsQuery = itemsQuery.where(matches);
         }
 
         const totalRow = await totalQuery.executeTakeFirstOrThrow();
@@ -566,8 +563,7 @@ class SqliteWorkspaceAccessStore implements WorkspaceAccessStore {
         if (input.cursor && !cursor) throw new Error('Invalid customer cursor');
         let rows = this.db.selectFrom('users').select(['id', 'email', 'display_name', 'created_at']);
         if (query) {
-            const pattern = `%${escapeLike(query)}%`;
-            rows = rows.where(sql<boolean>`(email LIKE ${pattern} ESCAPE '\\' OR display_name LIKE ${pattern} ESCAPE '\\' OR id LIKE ${pattern} ESCAPE '\\')`);
+            rows = rows.where(userMatches(query));
         }
         if (cursor) rows = rows.where(sql<boolean>`(created_at < ${cursor[0]} OR (created_at = ${cursor[0]} AND id < ${cursor[1]}))`);
         const page = await rows.orderBy('created_at', 'desc').orderBy('id', 'desc').limit(limit + 1).execute();
@@ -649,17 +645,10 @@ class SqliteWorkspaceAccessStore implements WorkspaceAccessStore {
 
         if (!query) return [];
 
-        const pattern = `%${query}%`;
         const rows = await this.db
             .selectFrom('users')
             .select(['id', 'email', 'display_name'])
-            .where((eb) =>
-                eb.or([
-                    eb('email', 'like', pattern),
-                    eb('display_name', 'like', pattern),
-                    eb('id', 'like', pattern),
-                ])
-            )
+            .where(userMatches(query))
             .limit(limit)
             .execute();
 
@@ -811,17 +800,10 @@ class SqliteAdminUserStore implements AdminUserStore {
 
         if (!query) return [];
 
-        const pattern = `%${query}%`;
         const rows = await this.db
             .selectFrom('users')
             .select(['id', 'email', 'display_name'])
-            .where((eb) =>
-                eb.or([
-                    eb('email', 'like', pattern),
-                    eb('display_name', 'like', pattern),
-                    eb('id', 'like', pattern),
-                ])
-            )
+            .where(userMatches(query))
             .limit(limit)
             .execute();
 
