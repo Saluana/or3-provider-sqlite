@@ -2101,7 +2101,9 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                 ) AS normalized_hash
                 FROM reference_edges
             )
-            SELECT source_table, source_id, raw_hash, normalized_hash
+            -- Repeated attachments share one cursor key. Collapse them before
+            -- applying the page limit so the lookahead always advances.
+            SELECT DISTINCT source_table, source_id, raw_hash, normalized_hash
             FROM normalized_edges
             WHERE normalized_hash <> ''
               AND (? IS NULL OR normalized_hash = ?)

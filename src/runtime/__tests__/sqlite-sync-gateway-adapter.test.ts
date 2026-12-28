@@ -2097,6 +2097,26 @@ describe('SqliteSyncGatewayAdapter', () => {
             expect(found).toEqual(['a'.repeat(64), 'b'.repeat(64), 'c'.repeat(64)]);
         });
 
+        it.each(['native', 'd1'] as const)('pages repeated attachment references consistently on %s', async runtime => {
+            if (runtime === 'd1') await useD1TestDatabase();
+            const hash = `sha256:${'a'.repeat(64)}`;
+            const batch = makeBatch(['message-1', 'message-2'].map(id => makeOp({
+                tableName: 'messages', pk: id, payload: { id, file_hashes: JSON.stringify([hash, hash]) },
+            })));
+            await adapter.push(stubEvent, { ...batch, historyIncarnation: await readHistoryIncarnation() });
+
+            const query = { scope: { workspaceId: WORKSPACE_ID }, kind: 'reference_edges' as const, limit: 1 };
+            const first = await adapter.queryCanonicalStorage(stubEvent, query);
+            expect(first.hasMore).toBe(true);
+            const last = await adapter.queryCanonicalStorage(stubEvent, { ...query, cursor: first.nextCursor });
+            expect(last.hasMore).toBe(false);
+            const all = await adapter.queryCanonicalStorage(stubEvent, { ...query, limit: 10 });
+            expect(all.items).toEqual([...first.items, ...last.items]);
+            expect(all.items).toEqual(['message-1', 'message-2'].map(sourceId => ({
+                kind: 'reference', sourceTable: 'messages', sourceId, hash: 'a'.repeat(64),
+            })));
+        });
+
         it('pages active persisted reservations and excludes expired/cancelled rows', async () => {
             const now = Math.floor(Date.now() / 1000);
             await adapter.reserveUploadIntent(stubEvent, {
