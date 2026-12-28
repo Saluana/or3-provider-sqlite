@@ -17,6 +17,8 @@ import { sqliteSyncAdminAdapter } from '../server/admin/adapters/sync-sqlite';
 import {
     beginSyncMaintenanceRun,
     completeSyncMaintenanceRun,
+    computeSyncMaintenanceBacklog,
+    SYNC_MAINTENANCE_RETENTION_SECONDS,
     failSyncMaintenanceRun,
     getSyncMaintenanceState,
     _resetSyncMaintenanceStateForTest,
@@ -199,6 +201,24 @@ describe('SQLite sync admin GC', () => {
             .prepare('SELECT COUNT(*) as cnt FROM tombstones WHERE workspace_id = ?')
             .get(WORKSPACE_ID) as { cnt: number };
         expect(remaining.cnt).toBe(0);
+    });
+
+    it('counts only the removable prefix when change timestamps run backwards', async () => {
+        await adapter.push(stubEvent, {
+            historyIncarnation: await readHistoryIncarnation(), scope: { workspaceId: WORKSPACE_ID },
+            ops: ['first', 'recent', 'backdated'].map(pk => makeOp({ tableName: 'threads', pk })),
+        });
+        const raw = getRawDb();
+        raw.prepare('UPDATE change_log SET created_at = 0 WHERE server_version IN (1, 3)').run();
+
+        expect(computeSyncMaintenanceBacklog(SYNC_MAINTENANCE_RETENTION_SECONDS)).toBe(1);
+        const result = await sqliteSyncAdminAdapter.runAction!(
+            stubEvent, 'sync.gc-change-log', {}, makeActionContext(WORKSPACE_ID)
+        );
+        expect(raw.prepare('SELECT server_version FROM change_log ORDER BY server_version').all())
+            .toEqual([{ server_version: 2 }, { server_version: 3 }]);
+        expect(result).toMatchObject({ ok: true, backlog: 0 });
+        expect(getSyncMaintenanceState().backlog).toBe(0);
     });
 
     it('records a failed maintenance state when GC throws', async () => {

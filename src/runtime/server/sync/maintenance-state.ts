@@ -59,9 +59,9 @@ export function getCachedSyncMaintenanceBacklog(): number | undefined {
 }
 
 /**
- * Count change-log entries eligible for GC across all workspaces: older than
- * the retention window AND behind every active device cursor for their
- * workspace. Cursors idle for a whole retention window intentionally do not
+ * Count only the prefix before each workspace's first recent change and
+ * through its oldest active device cursor, matching gcChangeLog even when
+ * timestamps go backwards. Cursors idle for a whole retention window do not
  * block collection because those clients snapshot-bootstrap on return.
  * Cached with a short TTL. Pass `force` after a GC pass so the recorded
  * backlog reflects the post-GC state.
@@ -92,11 +92,17 @@ function countEligibleChangeLog(retentionSeconds: number): number | undefined {
                     FROM device_cursors
                     WHERE updated_at >= ?
                     GROUP BY workspace_id
+                 ), recent AS (
+                    SELECT workspace_id, MIN(server_version) AS first_version
+                    FROM change_log
+                    WHERE created_at >= ?
+                    GROUP BY workspace_id
                  )
                  SELECT COUNT(*) AS cnt
                  FROM change_log cl
                  LEFT JOIN active_cursors ac ON ac.workspace_id = cl.workspace_id
-                 WHERE cl.created_at < ?
+                 LEFT JOIN recent ON recent.workspace_id = cl.workspace_id
+                 WHERE (recent.first_version IS NULL OR cl.server_version < recent.first_version)
                    AND (ac.min_version IS NULL OR cl.server_version <= ac.min_version)`
             )
             .get(cutoff, cutoff) as { cnt: number };
