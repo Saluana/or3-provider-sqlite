@@ -529,11 +529,13 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
         throw Object.assign(new Error('Maximum concurrent background jobs reached'), { name: 'BackgroundCapacityError' });
     }
 
-    async getJob(jobId: string, userId: string): Promise<BackgroundJob | null> {
+    async getJob(jobId: string, userId: string, signal?: AbortSignal): Promise<BackgroundJob | null> {
+        signal?.throwIfAborted();
         const row = await one<JobRow>(
             `SELECT * FROM background_jobs WHERE id = ?${userId === '*' ? '' : ' AND user_id = ?'}`,
             ...[jobId, ...(userId === '*' ? [] : [userId])]
         );
+        signal?.throwIfAborted();
         return row ? toJob(row) : null;
     }
 
@@ -1460,9 +1462,11 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
     async renewJobLease(
         jobId: string,
         leaseOwner: string,
-        _now: number,
+        heartbeatAt: number,
         leaseExpiresAt: number
     ): Promise<boolean> {
+        // Neither a stale heartbeat nor a clock rollback can revive an expired lease.
+        const now = Math.max(heartbeatAt, Date.now());
         return (
             (await run(
                 `UPDATE background_jobs SET lease_expires_at = ?, last_activity_at = ?
@@ -1470,10 +1474,10 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                AND lease_owner = ?
                AND lease_expires_at > ?`,
                 leaseExpiresAt,
-                Date.now(),
+                now,
                 jobId,
                 leaseOwner,
-                Date.now()
+                now
             )) > 0
         );
     }

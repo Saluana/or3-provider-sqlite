@@ -122,6 +122,7 @@ function conflictFields(winner: PushWinner | undefined, legacyPayload: boolean) 
 
 // Consumed uploads occupy quota until canonical metadata arrives or their
 // authorization expires. Exact receipt retries share that original lifetime.
+// Materialized generation tickets are permanent history even after a tombstone.
 // Grouping content hashes preserves duplicate intents'
 // charge when another intent is cancelled, without charging the bytes twice.
 const PENDING_UPLOAD_RESERVATIONS_SQL = `
@@ -130,6 +131,10 @@ const PENDING_UPLOAD_RESERVATIONS_SQL = `
     FROM upload_intents AS intent
     WHERE intent.workspace_id = ? AND intent.status IN ('active', 'consumed')
       AND intent.expires_at > ? AND intent.size_bytes > 0
+      AND NOT EXISTS (
+          SELECT 1 FROM storage_generation_uploads AS binding
+          WHERE binding.intent_id = intent.id AND binding.state = 'materialized'
+      )
       AND NOT EXISTS (
           SELECT 1 FROM s_file_meta AS metadata
           WHERE metadata.workspace_id = intent.workspace_id AND metadata.deleted = 0
@@ -1271,13 +1276,19 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                     || !Number.isSafeInteger(value[1]) || typeof value[2] !== 'string' || typeof value[3] !== 'string') throw new Error('Invalid canonical history cursor');
                 after = [value[1] as number, value[2], value[3]];
             }
+            const thread = `workspace_id = ? AND json_extract(data_json, '$.thread_id') = ?`;
+            const beyond = `(json_extract(data_json, '$.index'), COALESCE(json_extract(data_json, '$.order_key'), ''), id)
+                ${seek?.backward ? '<' : '>'} (?, ?, ?)`;
             const rows = raw.prepare(`SELECT id, data_json, clock, deleted FROM s_messages
-                WHERE workspace_id = ? AND json_extract(data_json, '$.thread_id') = ?
-                ${after ? `AND (json_extract(data_json, '$.index'), COALESCE(json_extract(data_json, '$.order_key'), ''), id) ${seek?.backward ? '<' : '>'} (?, ?, ?)` : ''}
+                WHERE ${thread} ${after ? `AND ${beyond}` : ''}
                 ORDER BY json_extract(data_json, '$.index') ${seek?.backward ? 'DESC' : 'ASC'}, COALESCE(json_extract(data_json, '$.order_key'), '') ${seek?.backward ? 'DESC' : 'ASC'}, id ${seek?.backward ? 'DESC' : 'ASC'} LIMIT ?`)
                 .all(actor.workspaceId, query.thread_id, ...(after ?? []), query.limit) as StoredRow[];
             const messages = rows.map(parse); const last = messages.at(-1);
-            return { status: 'ok' as const, revision, messages, next_cursor: messages.length === query.limit && last
+            // Probe just the ordering key, without loading another message or encoding a cursor at EOF.
+            const more = messages.length === query.limit && last &&
+                raw.prepare(`SELECT 1 FROM s_messages WHERE ${thread} AND ${beyond} LIMIT 1`)
+                    .get(actor.workspaceId, query.thread_id, last.index, last.order_key ?? '', last.id);
+            return { status: 'ok' as const, revision, messages, next_cursor: more && last
                 ? seek ? encodeCanonicalChatSeek({ ...seek, key: [Number(last.index), String(last.order_key ?? ''), last.id] })
                     : JSON.stringify([query.thread_id, last.index, last.order_key ?? '', last.id]) : undefined };
         })());
