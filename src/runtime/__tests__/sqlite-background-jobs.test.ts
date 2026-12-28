@@ -2823,6 +2823,17 @@ describe('SQLite durable request usage', () => {
         expect((await provider.getJob(id, params.userId))?.usage).toBeUndefined();
     });
 
+    it('rejects a lease renewal expired at the heartbeat or storage check', async () => {
+        const id = await provider.createJob({ ...params, execution });
+        const now = Date.now();
+        const expiry = now + 1_000;
+        await provider.claimJob(id, 'worker-a', now, expiry);
+        expect(await provider.renewJobLease(id, 'worker-a', expiry, expiry + 1_000)).toBe(false);
+        vi.mocked(Date.now).mockReturnValue(expiry);
+        expect(await provider.renewJobLease(id, 'worker-a', now, expiry + 1_000)).toBe(false);
+        expect(await provider.claimJob(id, 'worker-b', expiry, expiry + 1_000)).toMatchObject({ leaseOwner: 'worker-b' });
+    });
+
     it('does not let missing or expired lease owners change measurements or checkpoints', async () => {
         const id = await provider.createJob({ ...params, execution });
         const now = Date.now();

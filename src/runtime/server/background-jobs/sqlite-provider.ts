@@ -1446,9 +1446,11 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
     async renewJobLease(
         jobId: string,
         leaseOwner: string,
-        _now: number,
+        heartbeatAt: number,
         leaseExpiresAt: number
     ): Promise<boolean> {
+        // Neither a stale heartbeat nor a clock rollback can revive an expired lease.
+        const now = Math.max(heartbeatAt, Date.now());
         return (
             (await run(
                 `UPDATE background_jobs SET lease_expires_at = ?, last_activity_at = ?
@@ -1456,10 +1458,10 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                AND lease_owner = ?
                AND lease_expires_at > ?`,
                 leaseExpiresAt,
-                Date.now(),
+                now,
                 jobId,
                 leaseOwner,
-                Date.now()
+                now
             )) > 0
         );
     }
