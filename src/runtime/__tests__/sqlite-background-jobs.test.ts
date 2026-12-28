@@ -2724,6 +2724,26 @@ describe('SQLite durable request usage', () => {
         }
     );
 
+    it('rejects late streaming progress while a leased chat is stopping', async () => {
+        const id = await provider.createJob({ ...params, execution });
+        const now = Date.now();
+        await provider.claimJob(id, 'worker', now, now + 60_000);
+        await provider.updateJob(id, { leaseOwner: 'worker', contentChunk: 'saved', usage: measuredUsage() });
+        expect(await provider.abortJob(id, params.userId)).toBe(true);
+
+        await expect(provider.updateJob(id, {
+            leaseOwner: 'worker', contentChunk: 'late', usage: measuredUsage(400, 1),
+        })).rejects.toMatchObject({ name: 'AbortError' });
+        await expect(provider.updateJob(id, { leaseOwner: 'stale', contentChunk: 'late' }))
+            .rejects.toMatchObject({ name: 'BackgroundJobLeaseLostError' });
+        expect(await provider.getJob(id, params.userId)).toMatchObject({
+            status: 'streaming', content: 'saved', usage: measuredUsage(),
+        });
+        expect(await provider.saveTerminalSnapshot(id, {
+            status: 'aborted', content: 'saved', reasoning: '', completedAt: now,
+        }, 'worker')).toBe(true);
+    });
+
     it('persists usage supplied only by the terminal snapshot and refuses late writes', async () => {
         const id = await provider.createJob(params);
         const usage = measuredUsage(400, 1);

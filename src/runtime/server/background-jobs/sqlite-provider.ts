@@ -675,10 +675,21 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
             where += ' AND lease_owner IS NULL';
         }
         const changes = await run(
-            `UPDATE background_jobs SET ${sets.join(', ')} WHERE ${where}`,
+            `UPDATE background_jobs SET ${sets.join(', ')} WHERE ${where}
+               AND json_type(execution_json, '$.cancellationRequestedAt') IS NULL`,
             ...values
         );
-        if (update.leaseOwner && changes === 0) throw leaseLost();
+        if (update.leaseOwner && changes === 0) {
+            // A stopped worker still owns the lease to save its aborted snapshot.
+            const stopping = await one(
+                `SELECT 1 FROM background_jobs WHERE id = ? AND status = 'streaming'
+                   AND lease_owner = ? AND lease_expires_at > ?
+                   AND json_type(execution_json, '$.cancellationRequestedAt') IS NOT NULL`,
+                jobId, update.leaseOwner, Date.now()
+            );
+            if (stopping) throw Object.assign(new Error('Job stopped by user'), { name: 'AbortError' });
+            throw leaseLost();
+        }
     }
 
     async completeJob(
