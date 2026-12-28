@@ -88,6 +88,33 @@ describe('sqlite admin stores', () => {
             .toMatchObject({ createdAt: 1_700_000_000_000 });
     });
 
+    it('matches literal underscores in email searches', async () => {
+        const store = createSqliteWorkspaceAccessStore();
+        const auth = new SqliteAuthWorkspaceStore();
+        for (const email of ['devXteam@example.com', 'dev_team@example.com']) {
+            await auth.getOrCreateUser({ provider: 'basic-auth', providerUserId: email, email });
+        }
+        expect(await store.searchUsers({ query: 'dev_team' }))
+            .toEqual([expect.objectContaining({ email: 'dev_team@example.com' })]);
+    });
+
+    it('matches literal workspace search text in both results and totals', async () => {
+        const store = createSqliteWorkspaceAccessStore();
+        const auth = new SqliteAuthWorkspaceStore();
+        const { userId: ownerUserId } = await auth.getOrCreateUser({
+            provider: 'basic-auth', providerUserId: 'search-owner',
+        });
+        await store.createWorkspace({ ownerUserId, name: '100% complete' });
+        await store.createWorkspace({ ownerUserId, name: '1000 projects', description: 'teamXnotes' });
+        await store.createWorkspace({ ownerUserId, name: 'Notes', description: 'team_notes' });
+
+        for (const [search, name] of [['100%', '100% complete'], ['team_notes', 'Notes']] as const) {
+            const page = await store.listWorkspaces({ search, page: 1, perPage: 10 });
+            expect(page.total).toBe(1);
+            expect(page.items.map(item => item.name)).toEqual([name]);
+        }
+    });
+
     it('persists workspace settings', async () => {
         const authStore = new SqliteAuthWorkspaceStore();
         const settingsStore = createSqliteWorkspaceSettingsStore();
