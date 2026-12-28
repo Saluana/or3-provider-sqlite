@@ -1593,7 +1593,8 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
     ): Promise<boolean> {
         const values: unknown[] = [phase, jobId];
         let where = 'id = ?';
-        if (options?.from && options.from.length > 0) {
+        if (options?.from) {
+            if (options.from.length === 0) return false;
             const placeholders = options.from.map(() => '?').join(', ');
             where += ` AND COALESCE(history_phase, 'ready') IN (${placeholders})`;
             values.push(...options.from);

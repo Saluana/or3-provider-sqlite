@@ -276,6 +276,17 @@ describe('SQLite durable request usage', () => {
         expect((await worker.completeAdmissionHistoryPhase(cancelled, params.userId))?.historyPhase).toBe('committed');
     });
 
+    it('rejects an empty set of allowed source phases without reopening committed history', async () => {
+        const id = await createOrdinaryAdmission();
+        await provider.abortJob(id, params.userId);
+        expect(await provider.setHistoryPhase(id, 'committed')).toBe(true);
+
+        expect(await provider.setHistoryPhase(id, 'finalization_pending', { from: [] })).toBe(false);
+        expect((await provider.getJob(id, params.userId))?.historyPhase).toBe('committed');
+        expect(await provider.getPendingHistoryJobs(1)).toEqual([]);
+        expect(await provider.setHistoryPhase(id, 'superseded', { from: ['committed'] })).toBe(true);
+    });
+
     it('retains and repairs stranded terminal ready history across terminal statuses and cleans explicit null history', async () => {
         const adapter = await prepareCanonicalWorkspace();
         const actor = { userId: params.userId, workspaceId: execution.workspaceId };
