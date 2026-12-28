@@ -1577,7 +1577,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
         return (
             (await run(
                 `UPDATE background_jobs SET status = ?, content = ?, reasoning = ?,
-                    tool_calls_json = ?, usage_json = COALESCE(?, usage_json), error = ?, completed_at = ?,
+                    tool_calls_json = COALESCE(?, tool_calls_json), usage_json = COALESCE(?, usage_json), error = ?, completed_at = ?,
                     history_phase = 'finalization_pending', delegation_history_retry_at = 0,
                     last_activity_at = ?, lease_owner = NULL, lease_expires_at = NULL
                  WHERE ${where}`,

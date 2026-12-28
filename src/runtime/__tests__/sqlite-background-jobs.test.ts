@@ -165,6 +165,20 @@ describe('SQLite durable request usage', () => {
         };
     }
 
+    it('keeps recorded tool calls when a terminal snapshot omits them, but accepts an explicit empty list', async () => {
+        const calls = [{ id: 'call', name: 'lookup', args: '{}', status: 'complete' as const, result: 'saved' }];
+        const snapshot = { status: 'complete' as const, content: 'done', reasoning: '', completedAt: Date.now() };
+        const saved = await provider.createJob(params);
+        const cleared = await provider.createJob({ ...params, generationId: 'cleared' });
+        for (const id of [saved, cleared]) await provider.updateJob(id, { tool_calls: calls });
+        expect(await provider.saveTerminalSnapshot(saved, snapshot)).toBe(true);
+        expect(await provider.saveTerminalSnapshot(cleared, { ...snapshot, toolCalls: [] })).toBe(true);
+
+        await reopen();
+        expect((await provider.getJob(saved, params.userId))?.tool_calls).toEqual(calls);
+        expect((await provider.getJob(cleared, params.userId))?.tool_calls).toEqual([]);
+    });
+
     // Drain failure inventory: parked and workflow jobs omitted by worker counts;
     // terminal history delivery mistaken for idle; double counting; state lost at
     // reopen; a missing/unavailable database mistaken for an empty database.
