@@ -331,6 +331,11 @@ function insertParameters(
     ];
 }
 
+// Match the host's getChatJobExecution. Workflows also persist an execution
+// object, but it holds only their scope and cannot be resumed by a chat worker.
+const chatExecution = `execution_json IS NOT NULL AND COALESCE(kind, 'chat') = 'chat'
+    AND json_type(execution_json, '$.kind') IS NULL`;
+
 // Never discard a committed prefix from a possibly dispatched or cancelled round.
 const resetToCheckpoint = `attempts > 0 AND json_type(execution_json, '$.delegationDispatch') IS NULL
     AND json_type(execution_json, '$.cancellationRequestedAt') IS NULL
@@ -766,7 +771,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                     ELSE usage_json END,
                 chunks_received = CASE WHEN ${resetToCheckpoint} THEN 0 ELSE chunks_received END,
                 attempts = attempts + 1
-             WHERE id = ? AND status = 'streaming' AND execution_json IS NOT NULL
+             WHERE id = ? AND status = 'streaming' AND ${chatExecution}
                AND json_extract(execution_json, '$.clientToolCall') IS NULL
                AND delegation_wait_active = 0 AND json_type(execution_json, '$.delegationWait') IS NULL
                AND COALESCE(history_phase, 'ready') = 'ready'
@@ -806,7 +811,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                 attempts = attempts + 1
              WHERE id = (
                 SELECT id FROM background_jobs
-                WHERE status = 'streaming' AND execution_json IS NOT NULL
+                WHERE status = 'streaming' AND ${chatExecution}
                   AND json_extract(execution_json, '$.clientToolCall') IS NULL
                   AND delegation_wait_active = 0 AND json_type(execution_json, '$.delegationWait') IS NULL
                   AND COALESCE(history_phase, 'ready') = 'ready'
