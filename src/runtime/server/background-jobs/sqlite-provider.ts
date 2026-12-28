@@ -524,11 +524,13 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
         throw Object.assign(new Error('Maximum concurrent background jobs reached'), { name: 'BackgroundCapacityError' });
     }
 
-    async getJob(jobId: string, userId: string): Promise<BackgroundJob | null> {
+    async getJob(jobId: string, userId: string, signal?: AbortSignal): Promise<BackgroundJob | null> {
+        signal?.throwIfAborted();
         const row = await one<JobRow>(
             `SELECT * FROM background_jobs WHERE id = ?${userId === '*' ? '' : ' AND user_id = ?'}`,
             ...[jobId, ...(userId === '*' ? [] : [userId])]
         );
+        signal?.throwIfAborted();
         return row ? toJob(row) : null;
     }
 

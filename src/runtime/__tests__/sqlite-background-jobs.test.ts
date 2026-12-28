@@ -2862,6 +2862,17 @@ describe('SQLite durable request usage', () => {
         expect(await provider.getJob(id, params.userId)).toMatchObject({ status: 'streaming', usage: measuredUsage() });
     });
 
+    it('honors cancellation before and during a viewer snapshot read', async () => {
+        const id = await provider.createJob(params);
+        const controller = new AbortController();
+        const read = () => provider.getJob(id, params.userId, controller.signal);
+        const pending = read();
+        const reason = new Error('Viewer disconnected');
+        controller.abort(reason);
+        await expect(pending).rejects.toBe(reason);
+        await expect(read()).rejects.toBe(reason);
+    });
+
     it('ignores malformed stored usage without breaking job text reads', async () => {
         const id = await provider.createJob({ ...params, initialContent: 'surviving text' });
         getRawDb().prepare('UPDATE background_jobs SET usage_json = ? WHERE id = ?').run('{broken', id);
