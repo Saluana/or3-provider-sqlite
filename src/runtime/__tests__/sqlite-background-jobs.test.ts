@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { destroySqliteDb, getRawDb, initializeSqliteDb } from '#sqlite-runtime/server/db/kysely';
+import { destroySqliteDb, getRawDb, getSqliteDb, initializeSqliteDb } from '#sqlite-runtime/server/db/kysely';
 import { runMigrations } from '#sqlite-runtime/server/db/migrate';
 import { SqliteBackgroundJobProvider } from '#sqlite-runtime/server/background-jobs/sqlite-provider';
 import { createD1TestDatabase } from '../../../test/support/d1-test-database';
@@ -2960,6 +2960,32 @@ describe('SQLite background jobs', () => {
     afterEach(async () => {
         vi.restoreAllMocks();
         await destroySqliteDb();
+    });
+
+    it('keeps acknowledged job writes when an unrelated transaction rolls back', async () => {
+        const provider = new SqliteBackgroundJobProvider();
+        const params = { userId: 'owner', threadId: 'thread', messageId: 'message', model: 'test-model' };
+        const existing = await provider.createJob(params);
+        const started = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const unrelated = getSqliteDb().transaction().execute(async () => {
+            started.resolve();
+            await release.promise;
+            throw new Error('unrelated rollback');
+        });
+        await started.promise;
+        const created = provider.createJob({ ...params, messageId: 'next' });
+        const updated = provider.updateJob(existing, { contentChunk: 'saved' });
+        const cancelled = provider.cancelAdmission(params.userId, 'cancelled');
+        await new Promise<void>(resolve => setImmediate(resolve));
+        release.resolve();
+        await expect(unrelated).rejects.toThrow('unrelated rollback');
+        const [id] = await Promise.all([created, updated, cancelled]);
+
+        expect(await provider.getJob(id, params.userId)).toMatchObject({ id });
+        expect(await provider.getJob(existing, params.userId)).toMatchObject({ content: 'saved' });
+        await expect(provider.createJob({ ...params, idempotencyKey: 'cancelled' }))
+            .rejects.toMatchObject({ name: 'AdmissionCancelledError' });
     });
 
     it('keeps a live job visible across provider instances', async () => {
