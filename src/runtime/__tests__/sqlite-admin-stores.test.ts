@@ -89,13 +89,14 @@ describe('sqlite admin stores', () => {
     });
 
     it('matches literal underscores in email searches', async () => {
-        const store = createSqliteWorkspaceAccessStore();
         const auth = new SqliteAuthWorkspaceStore();
         for (const email of ['devXteam@example.com', 'dev_team@example.com']) {
             await auth.getOrCreateUser({ provider: 'basic-auth', providerUserId: email, email });
         }
-        expect(await store.searchUsers({ query: 'dev_team' }))
-            .toEqual([expect.objectContaining({ email: 'dev_team@example.com' })]);
+        for (const store of [createSqliteWorkspaceAccessStore(), createSqliteAdminUserStore()]) {
+            expect(await store.searchUsers({ query: 'dev_team' }))
+                .toEqual([expect.objectContaining({ email: 'dev_team@example.com' })]);
+        }
     });
 
     it('matches literal workspace search text in both results and totals', async () => {

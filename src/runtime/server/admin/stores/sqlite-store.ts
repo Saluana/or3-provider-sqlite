@@ -800,17 +800,10 @@ class SqliteAdminUserStore implements AdminUserStore {
 
         if (!query) return [];
 
-        const pattern = `%${query}%`;
         const rows = await this.db
             .selectFrom('users')
             .select(['id', 'email', 'display_name'])
-            .where((eb) =>
-                eb.or([
-                    eb('email', 'like', pattern),
-                    eb('display_name', 'like', pattern),
-                    eb('id', 'like', pattern),
-                ])
-            )
+            .where(userMatches(query))
             .limit(limit)
             .execute();
 
