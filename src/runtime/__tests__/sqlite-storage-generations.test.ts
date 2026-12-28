@@ -12,6 +12,7 @@ import type { H3Event } from 'h3';
 import type { ChatGenerationAdmissionEnvelope } from '~~/shared/chat/background-history';
 import { _resetForTest, destroySqliteDb, getRawDb, initializeSqliteDb } from '../server/db/kysely';
 import { runMigrations } from '../server/db/migrate';
+import { createSqliteWebhookStore } from '../server/webhooks/sqlite-webhook-store';
 import { SqliteExternalStorageGenerationCoordinator } from '../server/storage/sqlite-generation-coordinator';
 import { generationGuardTriggers, GENERATION_PROOF_ROWS, GENERATION_PROOF_EDGES } from '../server/db/storage-generation-guards';
 import { SqliteSyncGatewayAdapter } from '../server/sync/sqlite-sync-gateway-adapter';
@@ -77,6 +78,14 @@ it.runIf(process.platform === 'linux')('registered adapter coordinates opted-in 
 });
 
 describe('dormant managed storage generation coordinator', () => {
+    it('keeps FULL durability for managed storage after opening the shared webhook store', async () => {
+        await createSqliteWebhookStore().listAdminWebhooks();
+
+        await coordinator.registerVerifiedGeneration(registration);
+        expect(await coordinator.getGeneration(key)).toMatchObject({ state: 'verified' });
+        expect(raw.pragma('synchronous', { simple: true })).toBe(2);
+    });
+
     it('keeps runtime deletion capabilities absent and empty-schema legacy writers unchanged', async () => {
         source('s_messages', 'legacy', { file_hashes: [' legacy alias '] });
         metadata({ malformed: true }, 'legacy-id');
