@@ -559,7 +559,8 @@ class SqliteWebhookStore implements WebhookStore {
                 UPDATE webhook_delivery_logs
                 SET status = ?, attempt = ?, http_status = ?, error_message = ?, response_body = ?,
                     duration_ms = ?, next_retry_at = ?, claimed_by = ?, claimed_at = ?
-                WHERE id = ?
+                -- A dispatcher may finish after another worker cancelled its claim.
+                WHERE id = ? AND (status <> 'cancelled' OR ? = 'cancelled')
             `
             )
             .run(
@@ -572,7 +573,8 @@ class SqliteWebhookStore implements WebhookStore {
                 nextRetryAt,
                 clearClaim ? null : current.claimed_by,
                 clearClaim ? null : current.claimed_at,
-                logId
+                logId,
+                status
             );
     }
 
