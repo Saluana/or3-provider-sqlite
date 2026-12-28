@@ -1664,9 +1664,10 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                       started_at ASC, id ASC
              LIMIT ?`;
 
+        const result: BackgroundJob[] = [];
         for (let attempt = 0; attempt < 5; attempt++) {
             const rows = await all<JobRow>(query, Date.now(), pageSize);
-            const result: BackgroundJob[] = [];
+            result.length = 0;
             let blockedAny = false;
             for (const row of rows) {
                 const job = toJob(row);
@@ -1701,9 +1702,10 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                 }
                 result.push(job);
             }
-            if (!blockedAny || result.length >= pageSize) return result;
+            if (!blockedAny || result.length >= pageSize) break;
         }
-        return [];
+        // Exhausting the refill budget must not discard the last partial page.
+        return result;
     }
 
     async cleanupExpired(): Promise<number> {

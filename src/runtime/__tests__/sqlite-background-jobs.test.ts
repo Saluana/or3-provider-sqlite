@@ -450,6 +450,24 @@ describe('SQLite durable request usage', () => {
         expect(await provider.getJob(tabOnlyId, params.userId)).toMatchObject({ id: tabOnlyId, historyPhase: 'blocked' });
     });
 
+    it('returns a ready history delivery even when legacy rows exhaust the refill budget', async () => {
+        const healthy = await createOrdinaryAdmission();
+        vi.mocked(Date.now).mockReturnValue(Date.now() + 1);
+        for (let i = 0; i < 5; i++) {
+            const legacy = await createOrdinaryAdmission();
+            await provider.abortJob(legacy, params.userId);
+            getRawDb().prepare('UPDATE background_jobs SET sync_provider_id = NULL WHERE id = ?').run(legacy);
+        }
+
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+            expect((await provider.getPendingHistoryJobs(2)).map(job => job.id)).toEqual([healthy]);
+            expect(warn).toHaveBeenCalledTimes(5);
+        } finally {
+            warn.mockRestore();
+        }
+    });
+
     it('creates a scoped child admission with canonical ordered history', async () => {
         const adapter = await prepareCanonicalWorkspace();
         const input = await prepareChildAdmission(7_200_000, true, true, parentHistory, true);
