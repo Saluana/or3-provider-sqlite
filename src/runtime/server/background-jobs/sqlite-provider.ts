@@ -26,7 +26,7 @@ import { matchesToolResultStorage } from '~~/shared/chat/tool-result-artifact';
 import { normalizeError, serializeError } from '~~/shared/errors';
 import { randomUUID } from 'node:crypto';
 import { d1All, d1Run } from '../db/d1';
-import { getRawDb, getSqliteDriver, isD1Driver } from '../db/kysely';
+import { getRawDb, getSqliteDriver, isD1Driver, withNativeConnection } from '../db/kysely';
 import { resolveCanonicalProjectOwnership } from '../sync/canonical-project-ownership';
 import { backgroundFinalizationFingerprint } from '../sync/background-history-fingerprint';
 
@@ -246,9 +246,9 @@ async function all<T>(
     ...parameters: unknown[]
 ): Promise<T[]> {
     if (isD1Driver()) return d1All<T>(statement, ...parameters);
-    return getRawDb()
+    return withNativeConnection(() => getRawDb()
         .prepare(statement)
-        .all(...parameters) as T[];
+        .all(...parameters) as T[]);
 }
 
 async function one<T>(
@@ -256,9 +256,9 @@ async function one<T>(
     ...parameters: unknown[]
 ): Promise<T | undefined> {
     if (isD1Driver()) return (await d1All<T>(statement, ...parameters))[0];
-    return getRawDb()
+    return withNativeConnection(() => getRawDb()
         .prepare(statement)
-        .get(...parameters) as T | undefined;
+        .get(...parameters) as T | undefined);
 }
 
 async function run(
@@ -269,9 +269,9 @@ async function run(
         const result = await d1Run(statement, ...parameters);
         return result.meta?.changes ?? 0;
     }
-    return getRawDb()
+    return withNativeConnection(() => getRawDb()
         .prepare(statement)
-        .run(...parameters).changes;
+        .run(...parameters).changes);
 }
 
 function leaseLost(): Error {
@@ -579,7 +579,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
 
         if (!isD1Driver()) {
             const raw = getRawDb();
-            return raw
+            return withNativeConnection(() => raw
                 .transaction(() => {
                     raw.prepare(
                         'DELETE FROM background_admission_cancels WHERE expires_at <= ?'
@@ -606,7 +606,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                     }
                     return { aborted: false, jobId: job.id, pending: false };
                 })
-                .immediate();
+                .immediate());
         }
 
         await run(
@@ -1056,7 +1056,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
         if (isD1Driver()) throw new Error('Atomic delegation admission is unavailable for D1');
         const config = getJobConfig();
         const raw = getRawDb();
-        return raw.transaction(() => {
+        return withNativeConnection(() => raw.transaction(() => {
             const now = Date.now();
             const parent = raw.prepare('SELECT * FROM background_jobs WHERE id = ?').get(input.parentJobId) as JobRow | undefined;
             if (!parent || parent.status !== 'streaming' || (parent.history_phase ?? 'ready') !== 'ready' ||
@@ -1155,14 +1155,14 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
             raw.prepare('UPDATE background_jobs SET execution_json = ?, last_activity_at = ? WHERE id = ?')
                 .run(json({ ...execution, delegationWait: nextWait }), admissionAt, parent.id);
             return { status: 'admitted', jobId, replayed: false };
-        }).immediate() as DelegationChildAdmissionResult;
+        }).immediate() as DelegationChildAdmissionResult);
     }
 
     async commitDelegationWait(input: DelegationWaitCommit): Promise<boolean> {
         if (isD1Driver()) throw new Error('Atomic delegation coordination is unavailable for D1');
         const proposed = DelegationWaitSchema.parse(input.wait);
         const raw = getRawDb();
-        return raw.transaction(() => {
+        return withNativeConnection(() => raw.transaction(() => {
             const now = Date.now();
             const parent = raw.prepare('SELECT * FROM background_jobs WHERE id = ?').get(input.parentJobId) as JobRow | undefined;
             if (!parent || parent.lease_owner !== input.leaseOwner || !parent.lease_expires_at ||
@@ -1225,7 +1225,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                   AND json_extract(execution_json, '$.delegationWait.revision') = ?`)
                 .run(JSON.stringify(proposed), committedAt, parent.id, parent.status,
                     input.leaseOwner, committedAt, input.expectedRevision).changes > 0;
-        }).immediate() as boolean;
+        }).immediate() as boolean);
     }
 
     async stopInvalidDelegationWait(input: {
@@ -1233,7 +1233,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
     }): Promise<'valid' | 'stopped' | 'not-owned' | 'unavailable'> {
         if (isD1Driver()) throw new Error('Atomic delegation coordination is unavailable for D1');
         const raw = getRawDb();
-        return raw.transaction(() => {
+        return withNativeConnection(() => raw.transaction(() => {
             const now = Date.now();
             const parent = raw.prepare('SELECT * FROM background_jobs WHERE id = ?').get(input.parentJobId) as JobRow | undefined;
             if (!parent || parent.status !== 'streaming' || parent.lease_owner !== input.leaseOwner ||
@@ -1282,7 +1282,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                   AND json_extract(execution_json, '$.delegationWait.revision') = ?`)
                 .run(changedAt, changedAt, parent.id, input.leaseOwner, changedAt, input.expectedRevision);
             return changed.changes ? 'stopped' : 'not-owned';
-        }).immediate() as 'valid' | 'stopped' | 'not-owned' | 'unavailable';
+        }).immediate() as 'valid' | 'stopped' | 'not-owned' | 'unavailable');
     }
 
     async cleanupDelegationWait(input: {
@@ -1306,7 +1306,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
         const raw = getRawDb();
         const leaseLost = Symbol('delegation cleanup lease lost');
         try {
-            return raw.transaction(() => {
+            return await withNativeConnection(() => raw.transaction(() => {
                 const now = Date.now();
                 const parent = raw.prepare('SELECT * FROM background_jobs WHERE id = ?').get(input.parentJobId) as JobRow | undefined;
                 if (!parent || parent.lease_owner !== input.leaseOwner || !parent.lease_expires_at || parent.lease_expires_at <= now)
@@ -1383,7 +1383,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                     .run(JSON.stringify(nextWait), committedAt, parent.id, input.leaseOwner, committedAt, input.expectedRevision);
                 if (!nextExecution.changes) throw leaseLost;
                 return 'pending';
-            }).immediate() as 'not-owned' | 'pending' | 'settled';
+            }).immediate() as 'not-owned' | 'pending' | 'settled');
         } catch (error) {
             if (error === leaseLost) return 'not-owned';
             throw error;
@@ -1394,7 +1394,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
         if (isD1Driver()) throw new Error('Atomic delegation coordination is unavailable for D1');
         const config = getJobConfig();
         const raw = getRawDb();
-        return raw.transaction(() => {
+        return withNativeConnection(() => raw.transaction(() => {
             const now = Date.now();
             const parent = raw.prepare('SELECT * FROM background_jobs WHERE id = ?').get(input.parentJobId) as JobRow | undefined;
             if (!parent || parent.status !== 'streaming' || (parent.history_phase ?? 'ready') !== 'ready' ||
@@ -1438,7 +1438,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                 .run(json(checkpoint.execution), json(checkpoint.toolCalls), resumedAt,
                     parent.id, input.leaseOwner, resumedAt, input.expectedRevision).changes;
             return changed ? 'resumed' : 'not-owned';
-        }).immediate() as DelegationResumeResult;
+        }).immediate() as DelegationResumeResult);
     }
 
     async renewJobLease(
