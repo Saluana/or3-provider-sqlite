@@ -2814,6 +2814,23 @@ describe('SQLite durable request usage', () => {
         expect((await provider.getJob(id, params.userId))?.usage).toBeUndefined();
     });
 
+    it.each(['claimJob', 'claimNextJob'] as const)('%s skips workflow scopes and leaves workflow progress writable', async method => {
+        const now = Date.now();
+        const workflow = await provider.createJob({
+            ...params, kind: 'workflow', generationId: undefined,
+            execution: { version: 1, kind: 'workflow', workspaceId: execution.workspaceId },
+        });
+        const claimed = method === 'claimJob'
+            ? await provider.claimJob(workflow, 'worker', now, now + 60_000)
+            : await provider.claimNextJob('worker', now, now + 60_000);
+        expect(claimed).toBeNull();
+        await provider.updateJob(workflow, { contentChunk: 'progress' });
+        expect(await provider.getJob(workflow, params.userId)).toMatchObject({ attempts: 0, content: 'progress' });
+
+        const chat = await provider.createJob({ ...params, execution });
+        expect(await provider.claimNextJob('worker', now, now + 60_000)).toMatchObject({ id: chat });
+    });
+
     it.each(['claimJob', 'claimNextJob'] as const)('%s restores only checkpointed measurement on a new attempt', async (method) => {
         const checkpoint = measuredUsage();
         const id = await provider.createJob({ ...params, execution: {
