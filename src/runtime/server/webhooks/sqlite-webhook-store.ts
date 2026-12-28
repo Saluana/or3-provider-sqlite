@@ -257,23 +257,23 @@ class SqliteWebhookStore implements WebhookStore {
             >
         >
     ): Promise<WebhookRegistration> {
-        const current = await this.getWebhook(webhookId);
-        if (!current) {
-            throw new Error(`Webhook not found: ${webhookId}`);
-        }
-
-        const urlChanged =
-            typeof patch.url === 'string' && patch.url !== current.url;
-        const next: WebhookRegistration = {
-            ...current,
-            ...patch,
-            events: patch.events ?? current.events,
-            custom_hooks: patch.custom_hooks ?? current.custom_hooks,
-            health: urlChanged ? 'unknown' : current.health,
-            updated_at: Date.now(),
-        };
-
         const update = this.db.transaction(() => {
+            const current = this.readWebhook(webhookId);
+            if (!current) {
+                throw new Error(`Webhook not found: ${webhookId}`);
+            }
+
+            const urlChanged =
+                typeof patch.url === 'string' && patch.url !== current.url;
+            const next: WebhookRegistration = {
+                ...current,
+                ...patch,
+                events: patch.events ?? current.events,
+                custom_hooks: patch.custom_hooks ?? current.custom_hooks,
+                health: urlChanged ? 'unknown' : current.health,
+                updated_at: Date.now(),
+            };
+
             this.db
                 .prepare(
                     `
@@ -308,10 +308,10 @@ class SqliteWebhookStore implements WebhookStore {
                     insertCustomHook.run(webhookId, hookName);
                 }
             }
+            return next;
         });
 
-        update();
-        return next;
+        return update.immediate();
     }
 
     async deleteWebhook(webhookId: string): Promise<void> {
@@ -321,6 +321,10 @@ class SqliteWebhookStore implements WebhookStore {
     }
 
     async getWebhook(webhookId: string): Promise<WebhookRegistration | null> {
+        return this.readWebhook(webhookId);
+    }
+
+    private readWebhook(webhookId: string): WebhookRegistration | null {
         const row = this.db
             .prepare('SELECT * FROM webhook_registrations WHERE id = ?')
             .get(webhookId) as WebhookRow | undefined;
