@@ -81,6 +81,9 @@ const MAX_PULL_LIMIT = 1000;
 const MAX_SNAPSHOT_PAGE_SIZE = 1000;
 const DEFAULT_CANONICAL_STORAGE_PAGE_SIZE = 100;
 const MAX_CANONICAL_STORAGE_PAGE_SIZE = 500;
+// A 1024-code-unit sync key can occupy 6144 JSON bytes (8192 base64url
+// characters). Leave room for the reference hash, filter and cursor envelope.
+const MAX_CANONICAL_STORAGE_CURSOR_LENGTH = 9 * 1024;
 const SNAPSHOT_TTL_SECONDS = 60 * 60;
 const MAX_RETAINED_SNAPSHOTS_PER_USER = 4;
 const PRUNE_USER_SNAPSHOTS_SQL = `DELETE FROM sync_snapshots WHERE id IN (
@@ -757,7 +760,7 @@ function decodeCanonicalStorageCursor(
 ): string[] {
     if (!input) return [];
     try {
-        if (input.length > 2048) throw new Error('oversized');
+        if (input.length > MAX_CANONICAL_STORAGE_CURSOR_LENGTH) throw new Error('oversized');
         const parsed = JSON.parse(Buffer.from(input, 'base64url').toString('utf8')) as CanonicalStorageCursor;
         if (
             parsed.version !== 1 ||
