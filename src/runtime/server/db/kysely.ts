@@ -566,11 +566,15 @@ async function initialize(options?: SqliteDbOptions): Promise<Kysely<Or3SqliteDb
             }
             applyLocalPragmas(database, options);
         }
-        instance = new Kysely<Or3SqliteDb>({
+        const db = new Kysely<Or3SqliteDb>({
             dialect: new NativeSqliteDialect({ database: new KyselyDatabaseAdapter(database) }),
         });
+        // Kysely only destroys an initialized driver. Acquire once so even
+        // raw-only consumers (such as webhooks) release the native handle.
+        await db.connection().execute(async () => undefined);
+        instance = db;
         rawDb = database;
-        return instance;
+        return db;
     } catch (error) {
         database.close();
         throw error;
@@ -674,6 +678,8 @@ export function getD1Database(): D1Database {
 
 /** Destroy the current connection (primarily for tests). */
 export async function destroySqliteDb(): Promise<void> {
+    // A failed open already closes its handle and reports the error to its caller.
+    if (initialization) await initialization.catch(() => undefined);
     if (instance) await instance.destroy();
     instance = null;
     rawDb = null;
