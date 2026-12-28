@@ -7,8 +7,7 @@ Requires **Node.js 24.22.1 or newer on the 24.x line**, matching OR3 Chat. Devel
 ## Test the inbox with a matching OR3 Chat checkout
 
 The published SQLite pin in OR3 Chat predates the inbox. For local or CI tests,
-use the matching provider checkout with migration 041, `cancelSetup` and
-`museSignal`. From the host checkout, with the provider at `../or3-mcp-sqlite`, run
+use the matching provider checkout with migration 042 and `agentTools`. From the host checkout, with the provider at `../or3-mcp-sqlite`, run
 
 ```sh
 bun install --frozen-lockfile
@@ -20,8 +19,14 @@ bun run test server/mcp
 With the same environment and an authenticated `better-sqlite3` sync profile,
 `bun run dev` rebuilds the provider. For a local SSR qualification build,
 run `bun run build --inbox-sqlite`. Ordinary builds keep the installed package.
-Use a disposable database. A database migrated to 041 cannot be reopened
+Use a disposable database. A database migrated to 042 cannot be reopened
 with the older provider. Keep a backup before switching versions.
+
+### Agent tool permissions
+
+Migration `042_agent_tools` adds `mcp_agent_tools` and `mcp_tool_calls`. Existing conversations start with no permissions. The host supplies a synchronous update to `agentTools` under the SQLite writer lock. A call requires a fetched message belonging to the active agent. One device can claim a call. State changes advance the normal chat cursor.
+
+Replying, stopping or erasing removes call data. Revoking the connection also removes its grants. Restore the backup to downgrade.
 
 ## Release 0.0.40
 

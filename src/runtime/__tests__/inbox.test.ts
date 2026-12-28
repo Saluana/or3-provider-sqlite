@@ -325,3 +325,26 @@ it('rotates missed Muse wakeups, recovers stalled pickups twice and keeps the or
     vi.setSystemTime(s.get(id)!.expires);
     expect(s.museSignal(id)).toBeUndefined();
 });
+
+it('isolates tool state to an active grant and a fetched turn and forgets results on stop', async () => {
+    const store = await open();
+    const id = activate(store);
+    const other = activate(store, 'two');
+    const { requestId } = store.send(id, 'first', 'message');
+    const read = (a: string, r: string | null) => store.agentTools(a, r, (grants, calls) => ({ value: [grants, calls] }));
+    expect(() => read(id, requestId)).toThrow();
+    store.read(id);
+    store.agentTools(id, null, () => ({ grants: '[1]', value: true }));
+    store.agentTools(id, requestId, () => ({ calls: '[2]', value: true }));
+    expect(read(id, requestId)).toEqual(['[1]', '[2]']);
+    expect(read(other, null)).toEqual(['[]', '[]']);
+    expect(() => read(other, requestId)).toThrow();
+    expect(() => store.agentTools(id, requestId, () => ({ grants: '[]', value: true }))).toThrow();
+    store.agentTools(id, requestId, () => ({ grants: '[3]', calls: '[4]', value: true }));
+    expect(read(id, requestId)).toEqual(['[3]', '[4]']);
+    store.stop(id, requestId);
+    expect(() => read(id, requestId)).toThrow();
+    expect(getRawDb().prepare('SELECT * FROM mcp_tool_calls').all()).toHaveLength(0);
+    store.revoke(id);
+    expect(getRawDb().prepare('SELECT * FROM mcp_agent_tools').all()).toHaveLength(0);
+});

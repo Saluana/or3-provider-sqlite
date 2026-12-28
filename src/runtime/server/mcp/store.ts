@@ -84,6 +84,30 @@ export function createInboxStore(db: SqliteRawDatabase = getRawDb()) {
     }
     return {
         version: 1 as const, get, revoke, pending,
+        // Synchronous compare-and-update. Keep policy and payload formats in the host.
+        agentTools<T>(id: string, request: string | null, update: (grants: string, calls: string) =>
+            { value: T; grants?: string; calls?: string }): T {
+            return atomic(() => {
+                if (live(id).status !== 'active') fail('denied');
+                if (request !== null && byRequest(id, request).state !== 'fetched') fail('denied');
+                const grants = one<{ data: string }>('SELECT data FROM mcp_agent_tools WHERE agent=?', id);
+                const calls = request === null ? undefined :
+                    one<{ data: string }>('SELECT data FROM mcp_tool_calls WHERE request=?', request);
+                const change = update(grants?.data ?? '[]', calls?.data ?? '[]');
+                if (change.grants !== undefined) {
+                    // A remembered approval commits the permission and completed call together.
+                    if (request !== null && change.calls === undefined) fail('denied');
+                    run('INSERT OR REPLACE INTO mcp_agent_tools(agent,data) VALUES(?,?)', id, change.grants);
+                    if (request === null) run("UPDATE mcp_turns SET changed=? WHERE agent=? AND state='fetched'", next(id), id);
+                }
+                if (change.calls !== undefined) {
+                    if (request === null) fail('denied');
+                    run('INSERT OR REPLACE INTO mcp_tool_calls(request,data) VALUES(?,?)', request, change.calls);
+                    run('UPDATE mcp_turns SET changed=? WHERE request=?', next(id), request);
+                }
+                return change.value;
+            });
+        },
         list({ owner, workspace }: Owner) {
             return db.prepare('SELECT * FROM mcp_grants WHERE owner=? AND workspace=? ORDER BY created DESC')
                 .all(owner, workspace) as Grant[];
