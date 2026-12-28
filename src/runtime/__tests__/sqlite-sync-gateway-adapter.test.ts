@@ -2044,6 +2044,22 @@ describe('SqliteSyncGatewayAdapter', () => {
             });
         });
 
+        it.each(['native', 'd1'] as const)('resumes a reference page after a long Unicode source ID on %s', async runtime => {
+            if (runtime === 'd1') await useD1TestDatabase();
+            const id = '文'.repeat(1024);
+            const hashes = ['a', 'b'].map(letter => `sha256:${letter.repeat(64)}`);
+            const batch = makeBatch([makeOp({
+                tableName: 'messages', pk: id, payload: { id, file_hashes: JSON.stringify(hashes) },
+            })]);
+            await adapter.push(stubEvent, { ...batch, historyIncarnation: await readHistoryIncarnation() });
+
+            const query = { scope: { workspaceId: WORKSPACE_ID }, kind: 'reference_edges' as const, limit: 1 };
+            const first = await adapter.queryCanonicalStorage(stubEvent, query);
+            expect(first).toMatchObject({ items: [{ sourceId: id, hash: 'a'.repeat(64) }], hasMore: true });
+            const last = await adapter.queryCanonicalStorage(stubEvent, { ...query, cursor: first.nextCursor });
+            expect(last).toMatchObject({ items: [{ sourceId: id, hash: 'b'.repeat(64) }], hasMore: false });
+        });
+
         it('accepts a zero-byte upload reservation', async () => {
             const now = Math.floor(Date.now() / 1000);
             await expect(adapter.reserveUploadIntent(stubEvent, {
