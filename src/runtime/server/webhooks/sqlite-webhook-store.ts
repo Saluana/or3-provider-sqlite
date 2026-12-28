@@ -108,12 +108,6 @@ class SqliteWebhookStore implements WebhookStore {
     }
 
     private initialize(): void {
-        if (getSqliteDriver() !== 'turso') {
-            this.db.pragma?.('journal_mode = WAL');
-            this.db.pragma?.('synchronous = NORMAL');
-            this.db.pragma?.('foreign_keys = ON');
-        }
-
         this.db.exec?.(`
             CREATE TABLE IF NOT EXISTS webhook_registrations (
                 id TEXT PRIMARY KEY,
@@ -855,7 +849,16 @@ class LazySqliteWebhookStore implements WebhookStore {
 export function createSqliteWebhookStore(
     options: SqliteWebhookStoreOptions = {}
 ): WebhookStore {
-    if (options.database) return new SqliteWebhookStore(options.database);
+    // Only standalone connections need webhook defaults. The shared provider
+    // already applied its configured journal and durability settings.
+    if (options.database) {
+        if (getSqliteDriver() !== 'turso') {
+            options.database.pragma?.('journal_mode = WAL');
+            options.database.pragma?.('synchronous = NORMAL');
+            options.database.pragma?.('foreign_keys = ON');
+        }
+        return new SqliteWebhookStore(options.database);
+    }
 
     const dbOptions = options.path ? { path: options.path } : undefined;
     return new LazySqliteWebhookStore(
