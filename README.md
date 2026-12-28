@@ -28,12 +28,12 @@ Migration `042_agent_tools` adds `mcp_agent_tools` and `mcp_tool_calls`. Existin
 
 Replying, stopping or erasing removes call data. Revoking the connection also removes its grants. Restore the backup to downgrade.
 
-## Release 0.0.40
+## Unreleased agent inbox
 
-Requires an OR3 host with the agent inbox contract, `server/mcp/store.ts`: [Saluana/or3-chat commit `dcfeff1b6116a9cad93885bfdc7ed6413dd21dd0`](https://github.com/Saluana/or3-chat/commit/dcfeff1b6116a9cad93885bfdc7ed6413dd21dd0) or later. An older host cannot build with this version. Update OR3 and the provider together.
+Requires an OR3 host with the agent inbox contract, `server/mcp/store.ts`: [Saluana/or3-chat commit `8b74992cfa3d39e3126fdef3fb5d7159c0707479`](https://github.com/Saluana/or3-chat/commit/8b74992cfa3d39e3126fdef3fb5d7159c0707479) or later. An older host cannot build with this version. Update OR3 and the provider together.
 
 - Adds migration `040_agent_inbox` and the inbox store for cloud agents. The host keeps the feature off by default.
-- The tables are additive. SQLite 0.0.39 refuses to start on a database that already has migration 040, so going back means restoring the backup taken before the update.
+- The tables are additive. Provider versions without the inbox migrations refuse to start on a database that already has migration 040, so going back means restoring the backup taken before the update.
 
 ## Release 0.0.31
 

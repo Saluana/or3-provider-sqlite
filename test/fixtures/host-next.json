@@ -10,8 +10,8 @@
     },
     {
       "path": "app/utils/chat/types.ts",
-      "git_blob": "b47e8e740967178c08067722684e2ed2beaa6dfb",
-      "sha256": "d6a4d5325b407ba10fd3f7b78403a5e7de86324d48f58c920b2f4f28ca9ccc92"
+      "git_blob": "6302103067c47f702de5b9047de544e98f49d5f4",
+      "sha256": "2badbb5d2b07a87038461f57b17ff47675b3fb76012e16cf95d56121b05b1267"
     },
     {
       "path": "server/auth/can.ts",
@@ -140,8 +140,8 @@
     },
     {
       "path": "server/utils/chat/canonical-history-context.ts",
-      "git_blob": "0ad02a223aa7624d0afededeab9bca16a5b6e2d6",
-      "sha256": "d9e8ec64ca7b062b87b9f9cecb387eabc6cd2579b8fe3b62318e21f1194b101f"
+      "git_blob": "723795490d9ac97c0ad0a5c3197193ab3750eb1e",
+      "sha256": "422482c251d16e2341980fd30c01b3a0cbf7c994a3caa4096a446061b448e0c0"
     },
     {
       "path": "server/utils/chat/project-policy.ts",
@@ -155,8 +155,8 @@
     },
     {
       "path": "server/utils/chat/tool-registry.ts",
-      "git_blob": "e9dd2c137f7ac65f19e3fb8b5decf7814eaa0435",
-      "sha256": "46e3ac1727013b98eec803adf7d5351e0ece36d99a9e01746e9459998a64f5b2"
+      "git_blob": "2996cc3f080575c7b502810a2a255b1eef086653",
+      "sha256": "035e857454d4ef3df698b2f09642444a066e9404f36832fc018499340e29b021"
     },
     {
       "path": "server/utils/plugins/contribution-surface-selection.ts",
@@ -239,6 +239,11 @@
       "sha256": "1a3a46a72914c1742db7288e3066e91f61b2c23508f21e9d4ce6bc86eabd1c55"
     },
     {
+      "path": "shared/chat/json-point-bytes.ts",
+      "git_blob": "e28a8517dcb58e3908a16ad88dba21d10d25f89c",
+      "sha256": "68f8887ea76d81dd4dba4e7cfde5225cdc971166ae4584bbbc547fd059c73174"
+    },
+    {
       "path": "shared/chat/normalized-stream-reducer.ts",
       "git_blob": "42a7614f6b14eaa7e2f48c7a11c61fad42a90491",
       "sha256": "5ec90f6540b7c8773386a66bf303ad199c3dddc95a1a3691c501be94277b3c18"
@@ -275,8 +280,8 @@
     },
     {
       "path": "shared/chat/tool-result-artifact.ts",
-      "git_blob": "5013c1f412af6992d9f95fb974d07a7d26a212dc",
-      "sha256": "ef635ac24b96510bcec7427e32a70e48be265ac2e48aa721934263c3e76a1943"
+      "git_blob": "0bbf920784565d4d29bdecc69de4956931a63f59",
+      "sha256": "7b7308c48c4e71acb23f51652a92619d8857501dff484a2e2da12c698be3fe50"
     },
     {
       "path": "shared/chat/tool-schema.ts",
@@ -464,5 +469,5 @@
       "sha256": "c4da85b658ccdb48e4f2e629c5f043140d78e50a3996f359738f7505bcf66b77"
     }
   ],
-  "source_commit": "dcfeff1b6116a9cad93885bfdc7ed6413dd21dd0"
+  "source_commit": "8b74992cfa3d39e3126fdef3fb5d7159c0707479"
 }
