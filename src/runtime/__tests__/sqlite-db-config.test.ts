@@ -76,6 +76,27 @@ describe('sqlite db config guards', () => {
         expect(getRawDb()).toBeDefined();
     });
 
+    it('closes the native connection after raw-only webhook use', async () => {
+        const store = createSqliteWebhookStore({ path: ':memory:' });
+        await store.listAdminWebhooks();
+        const raw = getRawDb();
+        await destroySqliteDb();
+
+        expect(() => raw.prepare('SELECT 1')).toThrow(/closed|not open/i);
+        await expect(store.listAdminWebhooks()).rejects.toThrow(/closed|not open/i);
+    });
+
+    it('waits for pending initialization before destroying the singleton', async () => {
+        const opening = initializeSqliteDb({ path: ':memory:' });
+        const closing = destroySqliteDb();
+        const db = await opening;
+        await closing;
+        expect(() => getSqliteDb()).toThrow('not initialized');
+        expect(() => getRawDb()).toThrow('not initialized');
+        await expect(db.selectNoFrom(eb => eb.val(1).as('n')).execute()).rejects.toThrow(/destroyed/i);
+        expect(await initializeSqliteDb({ path: ':memory:' })).not.toBe(db);
+    });
+
     it('rejects unknown native driver selections', () => {
         process.env.OR3_SQLITE_DRIVER = 'not-a-driver';
         expect(() => getSqliteDriver()).toThrow('Unsupported OR3_SQLITE_DRIVER');
