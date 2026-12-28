@@ -620,6 +620,16 @@ describe('upload operations require exact durable guard authority', () => {
 });
 
 describe('retained generation restore tickets', () => {
+    it('reports only the current restore ticket after materialized metadata is deleted', async () => {
+        const pending = () => adapter.queryCanonicalStorage(event, {
+            scope: { workspaceId: key.workspaceId }, kind: 'active_reservations', now,
+        });
+        await tombstoneMaterializedGeneration();
+        expect((await pending()).items).toEqual([]);
+        await coordinator.reserveGenerationRestore(restoreRequest);
+        expect((await pending()).items).toMatchObject([{ reservationId: restoreRequest.intentId, sizeBytes: 10 }]);
+    });
+
     it('reserves an exact retained target without allocating bytes or replacing its generation', async () => {
         await tombstoneMaterializedGeneration();
         expect(await coordinator.reserveGenerationRestore(restoreRequest)).toMatchObject({

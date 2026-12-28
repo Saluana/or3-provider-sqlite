@@ -119,6 +119,7 @@ function conflictFields(winner: PushWinner | undefined, legacyPayload: boolean) 
 
 // Consumed uploads occupy quota until canonical metadata arrives or their
 // authorization expires. Exact receipt retries share that original lifetime.
+// Materialized generation tickets are permanent history even after a tombstone.
 // Grouping content hashes preserves duplicate intents'
 // charge when another intent is cancelled, without charging the bytes twice.
 const PENDING_UPLOAD_RESERVATIONS_SQL = `
@@ -127,6 +128,10 @@ const PENDING_UPLOAD_RESERVATIONS_SQL = `
     FROM upload_intents AS intent
     WHERE intent.workspace_id = ? AND intent.status IN ('active', 'consumed')
       AND intent.expires_at > ? AND intent.size_bytes > 0
+      AND NOT EXISTS (
+          SELECT 1 FROM storage_generation_uploads AS binding
+          WHERE binding.intent_id = intent.id AND binding.state = 'materialized'
+      )
       AND NOT EXISTS (
           SELECT 1 FROM s_file_meta AS metadata
           WHERE metadata.workspace_id = intent.workspace_id AND metadata.deleted = 0
