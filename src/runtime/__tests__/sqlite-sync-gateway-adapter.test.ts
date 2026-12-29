@@ -15,6 +15,7 @@ import { sql, type Kysely } from 'kysely';
 import { initializeSqliteDb, getSqliteDb, getRawDb, destroySqliteDb, _resetForTest } from '#sqlite-runtime/server/db/kysely';
 import { createD1TestDatabase } from '../../../test/support/d1-test-database';
 import { runMigrations } from '#sqlite-runtime/server/db/migrate';
+import { seedMembers } from '../../../test/support/membership';
 import { up as reconcileVerifiedStorage } from '#sqlite-runtime/server/db/migrations/027_verified_storage_usage';
 import { SqliteSyncGatewayAdapter } from '#sqlite-runtime/server/sync/sqlite-sync-gateway-adapter';
 import type {
@@ -46,6 +47,7 @@ const DEVICE_B = 'device-b';
 
 // Stub H3Event — adapter doesn't use it for SQLite (no token resolution needed)
 const stubEvent = {} as H3Event;
+const SESSION_USERS = ['user-a', 'user-b', 'user-alice', 'user-bob', 'user-snapshot', 'writer-a', 'writer-b'];
 
 let adapter: SqliteSyncGatewayAdapter;
 let d1TestDatabase: ReturnType<typeof createD1TestDatabase> | undefined;
@@ -55,6 +57,7 @@ async function useD1TestDatabase(): Promise<void> {
     d1TestDatabase = createD1TestDatabase();
     const db = await initializeSqliteDb({ driver: 'd1', d1Database: d1TestDatabase.database });
     await runMigrations(db);
+    await seedMembers(WORKSPACE_ID, ...SESSION_USERS);
 }
 
 function makeOp(overrides: Partial<PendingOp> & { tableName: string; pk: string }): PendingOp {
@@ -106,6 +109,7 @@ beforeEach(async () => {
     _resetForTest();
     const db = await initializeSqliteDb({ path: ':memory:' });
     await runMigrations(db);
+    await seedMembers(WORKSPACE_ID, ...SESSION_USERS);
     adapter = new SqliteSyncGatewayAdapter();
 });
 
@@ -128,7 +132,7 @@ describe('SqliteSyncGatewayAdapter', () => {
         { label: 'encoded normalized memberships', data: JSON.stringify([{ id: ' legacy ', kind: ' CHAT ' }]) },
     ])('resolves canonical project ownership for $label in the authorized storage snapshot', async ({ data }) => {
         const raw = getRawDb();
-        raw.prepare('INSERT INTO workspaces (id, name, owner_user_id) VALUES (?, ?, ?)').run(WORKSPACE_ID, 'Projects', 'owner');
+        raw.prepare('INSERT OR IGNORE INTO workspaces (id, name, owner_user_id) VALUES (?, ?, ?)').run(WORKSPACE_ID, 'Projects', 'owner');
         raw.prepare('INSERT INTO workspace_members (id, workspace_id, user_id, role) VALUES (?, ?, ?, ?)').run('owner-member', WORKSPACE_ID, 'owner', 'owner');
         const actor = { userId: 'owner', workspaceId: WORKSPACE_ID };
         await adapter.push(stubEvent, { ...makeBatch([makeOp({tableName:'threads',pk:'legacy',payload:{id:'legacy'}})]), historyIncarnation: await readHistoryIncarnation() });
@@ -149,7 +153,7 @@ describe('SqliteSyncGatewayAdapter', () => {
     });
     it.each(['not-json', {}, null, 'oversized', 'wrong-identity'])('reports unresolved legacy ownership for malformed project data %j without failing independent reads', async data => {
         const raw = getRawDb();
-        raw.prepare('INSERT INTO workspaces (id, name, owner_user_id) VALUES (?, ?, ?)').run(WORKSPACE_ID, 'Projects', 'owner');
+        raw.prepare('INSERT OR IGNORE INTO workspaces (id, name, owner_user_id) VALUES (?, ?, ?)').run(WORKSPACE_ID, 'Projects', 'owner');
         raw.prepare('INSERT INTO workspace_members (id, workspace_id, user_id, role) VALUES (?, ?, ?, ?)').run('owner-member', WORKSPACE_ID, 'owner', 'owner');
         const actor = { userId: 'owner', workspaceId: WORKSPACE_ID };
         await adapter.push(stubEvent, { ...makeBatch([
@@ -174,7 +178,7 @@ describe('SqliteSyncGatewayAdapter', () => {
 
     it('ends an exactly full chat page without encoding a redundant continuation', async () => {
         const raw = getRawDb();
-        raw.prepare('INSERT INTO workspaces (id, name, owner_user_id) VALUES (?, ?, ?)').run(WORKSPACE_ID, 'Messages', 'owner');
+        raw.prepare('INSERT OR IGNORE INTO workspaces (id, name, owner_user_id) VALUES (?, ?, ?)').run(WORKSPACE_ID, 'Messages', 'owner');
         raw.prepare('INSERT INTO workspace_members (id, workspace_id, user_id, role) VALUES (?, ?, ?, ?)').run('owner-member', WORKSPACE_ID, 'owner', 'owner');
         const actor = { userId: 'owner', workspaceId: WORKSPACE_ID };
         const query = { kind: 'thread_page' as const, thread_id: 'thread', limit: 1 };
@@ -193,7 +197,7 @@ describe('SqliteSyncGatewayAdapter', () => {
 
     it('reads a delete-before-put placeholder beside a live canonical sibling', async () => {
         const raw = getRawDb();
-        raw.prepare('INSERT INTO workspaces (id, name, owner_user_id) VALUES (?, ?, ?)').run(WORKSPACE_ID, 'Messages', 'owner');
+        raw.prepare('INSERT OR IGNORE INTO workspaces (id, name, owner_user_id) VALUES (?, ?, ?)').run(WORKSPACE_ID, 'Messages', 'owner');
         raw.prepare('INSERT INTO workspace_members (id, workspace_id, user_id, role) VALUES (?, ?, ?, ?)').run('owner-member', WORKSPACE_ID, 'owner', 'owner');
         await adapter.push(stubEvent, { ...makeBatch([
             makeOp({ tableName: 'messages', pk: 'absent', operation: 'delete', payload: undefined }),
@@ -216,7 +220,7 @@ describe('SqliteSyncGatewayAdapter', () => {
     it.each(['missing', 'deleted', 'foreign'] as const)(
         'releases canonical chats with an explicit %s project owner', async (state) => {
             const raw = getRawDb();
-            raw.prepare('INSERT INTO workspaces (id, name, owner_user_id) VALUES (?, ?, ?)').run(WORKSPACE_ID, 'Projects', 'owner');
+            raw.prepare('INSERT OR IGNORE INTO workspaces (id, name, owner_user_id) VALUES (?, ?, ?)').run(WORKSPACE_ID, 'Projects', 'owner');
             raw.prepare('INSERT INTO workspace_members (id, workspace_id, user_id, role) VALUES (?, ?, ?, ?)').run('owner-member', WORKSPACE_ID, 'owner', 'owner');
             await adapter.push(stubEvent, { ...makeBatch([
                 makeOp({ tableName: 'threads', pk: 'released-chat', payload: { id: 'released-chat', project_id: 'old-owner' } }),
@@ -249,7 +253,7 @@ describe('SqliteSyncGatewayAdapter', () => {
             let second = new Or3DB(`roundtrip-second-${randomUUID()}`);
             setHookEngine(createTypedHookEngine(createHookEngine()));
             await local.open(); await second.open();
-            getRawDb().prepare('INSERT INTO workspaces (id, name, owner_user_id) VALUES (?, ?, ?)').run(workspace, 'Disposable roundtrip', 'roundtrip-user');
+            getRawDb().prepare('INSERT OR IGNORE INTO workspaces (id, name, owner_user_id) VALUES (?, ?, ?)').run(workspace, 'Disposable roundtrip', 'roundtrip-user');
             getRawDb().prepare('INSERT INTO workspace_members (id, workspace_id, user_id, role) VALUES (?, ?, ?, ?)').run('roundtrip-member', workspace, 'roundtrip-user', 'owner');
             try {
                 getHookBridge(local).start();
@@ -319,7 +323,7 @@ describe('SqliteSyncGatewayAdapter', () => {
             await artifactMigrations.runMigrations(await artifactDb.initializeSqliteDb({ path: ':memory:' }));
             try {
                 const raw = artifactDb.getRawDb();
-                raw.prepare('INSERT INTO workspaces (id, name, owner_user_id) VALUES (?, ?, ?)').run(WORKSPACE_ID, 'Disposable canonical', 'canonical-user');
+                raw.prepare('INSERT OR IGNORE INTO workspaces (id, name, owner_user_id) VALUES (?, ?, ?)').run(WORKSPACE_ID, 'Disposable canonical', 'canonical-user');
                 raw.prepare('INSERT INTO workspace_members (id, workspace_id, user_id, role) VALUES (?, ?, ?, ?)').run('canonical-member', WORKSPACE_ID, 'canonical-user', 'owner');
                 const actor = { userId: 'canonical-user', workspaceId: WORKSPACE_ID };
                 const metadata = { branch_mode: 'compacted', root_thread_id: 'root', summary_message_id: 'summary',
@@ -633,7 +637,7 @@ describe('SqliteSyncGatewayAdapter', () => {
         it('lets a current viewer recover only their own settled admission receipt', async () => {
             const history = admission();
             const raw = getRawDb();
-            raw.prepare('INSERT INTO workspaces (id, name, owner_user_id) VALUES (?, ?, ?)')
+            raw.prepare('INSERT OR IGNORE INTO workspaces (id, name, owner_user_id) VALUES (?, ?, ?)')
                 .run(WORKSPACE_ID, 'Usage conversation', actor.userId);
             await adapter.admitChatGeneration(actor, history);
             await adapter.finalizeChatGeneration(actor, { admission: history, snapshot: snapshot() });

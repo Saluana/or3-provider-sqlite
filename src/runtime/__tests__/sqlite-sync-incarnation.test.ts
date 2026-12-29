@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import type { H3Event } from 'h3';
 import { initializeSqliteDb, destroySqliteDb, getRawDb, _resetForTest } from '../server/db/kysely';
 import { runMigrations } from '../server/db/migrate';
+import { seedMembers } from '../../../test/support/membership';
 import { createD1TestDatabase } from '../../../test/support/d1-test-database';
 import { SqliteSyncGatewayAdapter } from '../server/sync/sqlite-sync-gateway-adapter';
 import type { PendingOp } from '~~/shared/sync/types';
@@ -40,7 +41,7 @@ describe.each(['native','d1'])('%s history incarnation',driver=>{
     beforeEach(async()=>{
         _resetForTest(); if(driver==='d1') d1=createD1TestDatabase();
         db=await initializeSqliteDb(d1?{driver:'d1',d1Database:d1.database}:{path:':memory:'});
-        await runMigrations(db); adapter=new SqliteSyncGatewayAdapter();
+        await runMigrations(db); await seedMembers(scope.workspaceId,'owner'); adapter=new SqliteSyncGatewayAdapter();
         const tables=await rows<{name:string}>("SELECT name FROM sqlite_master WHERE name='sync_history'");
         history=tables.length?(await rows<{incarnation:string}>('SELECT incarnation FROM sync_history'))[0]!.incarnation:'pre-incarnation';
     });

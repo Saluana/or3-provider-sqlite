@@ -12,6 +12,7 @@ import { randomUUID } from 'node:crypto';
 import type { H3Event } from 'h3';
 import { initializeSqliteDb, getRawDb, destroySqliteDb, _resetForTest } from '../server/db/kysely';
 import { runMigrations } from '../server/db/migrate';
+import { seedMembers } from '../../../test/support/membership';
 import { SqliteSyncGatewayAdapter } from '../server/sync/sqlite-sync-gateway-adapter';
 import { sqliteSyncAdminAdapter } from '../server/admin/adapters/sync-sqlite';
 import {
@@ -133,6 +134,7 @@ describe('SQLite sync admin GC', () => {
         await adapter.push(stubEvent, { historyIncarnation: await readHistoryIncarnation(), scope: { workspaceId: WORKSPACE_ID }, ops });
 
         // Device cursor at 3 — entries 1..3 are behind it, 4..5 are not.
+        await seedMembers(WORKSPACE_ID, 'user-a');
         await adapter.updateCursor(makeSessionEvent('user-a', WORKSPACE_ID), { historyIncarnation: await readHistoryIncarnation(),
             scope: { workspaceId: WORKSPACE_ID },
             deviceId: 'device-a',
@@ -179,6 +181,7 @@ describe('SQLite sync admin GC', () => {
         });
         await adapter.push(stubEvent, { historyIncarnation: await readHistoryIncarnation(), scope: { workspaceId: WORKSPACE_ID }, ops: [delOp] });
 
+        await seedMembers(WORKSPACE_ID, 'user-a');
         await adapter.updateCursor(makeSessionEvent('user-a', WORKSPACE_ID), { historyIncarnation: await readHistoryIncarnation(),
             scope: { workspaceId: WORKSPACE_ID },
             deviceId: 'device-a',
