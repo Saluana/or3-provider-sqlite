@@ -96,7 +96,7 @@ const MIN_SYNC_RETENTION_SECONDS = 60 * 60;
 const MAX_SYNC_RETENTION_SECONDS = 365 * 24 * 60 * 60;
 const MAX_SYNC_PAYLOAD_BYTES = 256 * 1024;
 const MAX_SYNC_PAGE_BYTES = 1024 * 1024;
-const jsonBytes = (value: unknown): number => new TextEncoder().encode(JSON.stringify(value)).byteLength;
+const jsonBytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value));
 
 function splitPushBatch(): never {
     throw createError({ statusCode: 413, statusMessage: 'Split sync push batch' });
@@ -222,8 +222,9 @@ function addSnapshotRecords(total: number | undefined, changes: number | undefin
 }
 
 function snapshotPageSelection(headerId: string, after?: SnapshotPageToken['after']): { clause: string; parameters: string[] } {
+    // Collate the parameters so SQLite can seek the composite primary key.
     const clause = `FROM sync_snapshot_items WHERE snapshot_id = ?${after ? `
-        AND (table_name COLLATE BINARY, pk COLLATE BINARY, kind COLLATE BINARY) > (?, ?, ?)` : ''}
+        AND (table_name, pk, kind) > (? COLLATE BINARY, ? COLLATE BINARY, ? COLLATE BINARY)` : ''}
         ORDER BY table_name COLLATE BINARY ASC, pk COLLATE BINARY ASC, kind COLLATE BINARY ASC LIMIT ?`;
     const parameters = after
         ? [headerId, after.tableName, after.pk, after.kind]
@@ -1042,7 +1043,7 @@ async function retainPushFailureD1(op: PendingOp, error: StoredRecordUnavailable
 }
 
 function currentWinnerNative(
-    raw: ReturnType<typeof getRawDb>,
+    raw: Pick<ReturnType<typeof getRawDb>, 'prepare'>,
     workspaceId: string,
     tableName: string,
     pk: string
@@ -1277,17 +1278,21 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                 after = [value[1] as number, value[2], value[3]];
             }
             const thread = `workspace_id = ? AND json_extract(data_json, '$.thread_id') = ?`;
-            const beyond = `(json_extract(data_json, '$.index'), COALESCE(json_extract(data_json, '$.order_key'), ''), id)
-                ${seek?.backward ? '<' : '>'} (?, ?, ?)`;
+            // SQLite needs a scalar range to seek into the expression index.
+            // Keep the strict tuple comparison for equal indices and legacy order keys.
+            const comparison = seek?.backward ? '<' : '>';
+            const beyond = `json_extract(data_json, '$.index') ${comparison}= ?
+                AND (json_extract(data_json, '$.index'), COALESCE(json_extract(data_json, '$.order_key'), ''), id)
+                ${comparison} (?, ?, ?)`;
             const rows = raw.prepare(`SELECT id, data_json, clock, deleted FROM s_messages
                 WHERE ${thread} ${after ? `AND ${beyond}` : ''}
                 ORDER BY json_extract(data_json, '$.index') ${seek?.backward ? 'DESC' : 'ASC'}, COALESCE(json_extract(data_json, '$.order_key'), '') ${seek?.backward ? 'DESC' : 'ASC'}, id ${seek?.backward ? 'DESC' : 'ASC'} LIMIT ?`)
-                .all(actor.workspaceId, query.thread_id, ...(after ?? []), query.limit) as StoredRow[];
+                .all(actor.workspaceId, query.thread_id, ...(after ? [after[0], ...after] : []), query.limit) as StoredRow[];
             const messages = rows.map(parse); const last = messages.at(-1);
             // Probe just the ordering key, without loading another message or encoding a cursor at EOF.
             const more = messages.length === query.limit && last &&
                 raw.prepare(`SELECT 1 FROM s_messages WHERE ${thread} AND ${beyond} LIMIT 1`)
-                    .get(actor.workspaceId, query.thread_id, last.index, last.order_key ?? '', last.id);
+                    .get(actor.workspaceId, query.thread_id, last.index, last.index, last.order_key ?? '', last.id);
             return { status: 'ok' as const, revision, messages, next_cursor: more && last
                 ? seek ? encodeCanonicalChatSeek({ ...seek, key: [Number(last.index), String(last.order_key ?? ''), last.id] })
                     : JSON.stringify([query.thread_id, last.index, last.order_key ?? '', last.id]) : undefined };
@@ -2006,16 +2011,17 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                 WHERE workspace_id = ?
                   AND deleted = ?
                   AND id > ?
-                  AND (? IS NULL OR lower(
+                  -- Only normalize legacy prefixes and padding for possible matches.
+                  AND (? IS NULL OR (instr(lower(id), ?) > 0 AND lower(
                     CASE
                       WHEN instr(trim(id), ':') > 0
                       THEN substr(trim(id), instr(trim(id), ':') + 1)
                       ELSE trim(id)
                     END
-                  ) = ?)
+                  ) = ?))
                 ORDER BY id ASC
                 LIMIT ?
-            `, workspaceId, retained ? 1 : 0, after[0] ?? '', hash ?? null, hash ?? null, limit + 1);
+            `, workspaceId, retained ? 1 : 0, after[0] ?? '', hash ?? null, hash ?? null, hash ?? null, limit + 1);
 
             const hasMore = rows.length > limit;
             const page = hasMore ? rows.slice(0, limit) : rows;
@@ -2251,7 +2257,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         }
 
         // Use raw better-sqlite3 transaction for BEGIN IMMEDIATE semantics
-        const raw = getRawDb();
+        const database = getRawDb();
         const now = nowEpoch();
 
         const uniqueResults: PushResult['results'] = [];
@@ -2265,7 +2271,19 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         let advancedVersion = false;
         const hookEmissions: HookEmission[] = [];
 
-        const runTx = raw.transaction(() => {
+        const runTx = database.transaction(() => {
+            // Reuse SQL handles only for this batch. Every execution still reads
+            // current state, including preceding writes in the same transaction.
+            const statements = new Map<string, ReturnType<typeof database.prepare>>();
+            const raw = uniqueOps.length <= 1 ? database : {
+                prepare(query: string) {
+                    const cached = statements.get(query);
+                    if (cached) return cached;
+                    const statement = database.prepare(query);
+                    statements.set(query, statement);
+                    return statement;
+                },
+            };
             const current = raw.prepare('SELECT incarnation FROM sync_history WHERE id=1').get() as {incarnation:string} | undefined;
             if (current?.incarnation !== historyIncarnation) {
                 if (!validHistoryIncarnation(current?.incarnation)) throw new Error('Invalid sync history singleton');
@@ -2383,8 +2401,8 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
 
             // Prepared statements for hot-path inserts/upserts
             const insertChangeLog = raw.prepare(`
-                INSERT INTO change_log (id, workspace_id, server_version, table_name, pk, op, payload_json, clock, hlc, device_id, op_id, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO change_log (id, workspace_id, server_version, table_name, pk, op, payload_json, clock, hlc, device_id, op_id, created_at, intent_fingerprint)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `);
 
             const assignedVersions = new Map<string, number>();
@@ -2475,11 +2493,9 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                     op.stamp.hlc,
                     op.stamp.deviceId,
                     opId,
-                    now
+                    now,
+                    intentFingerprints.get(opId)
                 );
-
-                raw.prepare('UPDATE change_log SET intent_fingerprint = ? WHERE op_id = ?')
-                    .run(intentFingerprints.get(opId), opId);
 
                 const incomingRev = {
                     clock: op.stamp.clock,

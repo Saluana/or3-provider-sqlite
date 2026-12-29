@@ -972,17 +972,19 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                   AND child.status = 'streaming'
                 ORDER BY parent.delegation_wait_deadline, parent.started_at, parent.id, child.id LIMIT 20
             )`, now, now, now);
+        // Unary + keeps SQLite from choosing a status index for this text-only
+        // filter. The partial delegation indexes skip ordinary completed jobs.
         if (this.lastDelegationDiagnosticCheckAt === undefined || now < this.lastDelegationDiagnosticCheckAt ||
             now - this.lastDelegationDiagnosticCheckAt >= 60_000) {
             const unsupported = await all<{ id: string }>(
-                `SELECT id FROM background_jobs WHERE status IN ('streaming', 'complete', 'error', 'aborted')
+                `SELECT id FROM background_jobs WHERE +status IN ('streaming', 'complete', 'error', 'aborted')
                    AND json_type(execution_json, '$.delegationWait') IS NOT NULL
                    AND (json_extract(execution_json, '$.version') IS NOT 1
                         OR json_extract(execution_json, '$.delegationWait.version') IS NOT 1)
                  ORDER BY started_at, id LIMIT 20`
             );
             const quarantined = await all<{ id: string }>(
-                `SELECT id FROM background_jobs WHERE status IN ('streaming', 'complete', 'error', 'aborted')
+                `SELECT id FROM background_jobs WHERE +status IN ('streaming', 'complete', 'error', 'aborted')
                    AND json_type(execution_json, '$.delegationQuarantinedAt') IS NOT NULL
                  ORDER BY started_at, id LIMIT 20`
             );
@@ -1007,7 +1009,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                 execution_json = json_set(execution_json, '$.delegationQuarantinedAt', ?),
                 lease_owner = NULL, lease_expires_at = NULL
              WHERE id = (
-                 SELECT id FROM background_jobs WHERE status IN ('streaming', 'complete', 'error', 'aborted')
+                 SELECT id FROM background_jobs WHERE +status IN ('streaming', 'complete', 'error', 'aborted')
                    AND json_extract(execution_json, '$.version') = 1
                    AND json_type(execution_json, '$.delegationWait') IS NOT NULL
                    AND json_extract(execution_json, '$.delegationWait.version') = 1
@@ -1024,7 +1026,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
         const row = await one<JobRow>(
             `UPDATE background_jobs SET lease_owner = ?, lease_expires_at = ?, last_activity_at = ?
              WHERE id = (
-                 SELECT id FROM background_jobs WHERE status IN ('streaming', 'complete', 'error', 'aborted')
+                 SELECT id FROM background_jobs WHERE +status IN ('streaming', 'complete', 'error', 'aborted')
                    AND json_extract(execution_json, '$.version') = 1
                    AND json_type(execution_json, '$.delegationWait') IS NOT NULL
                    AND json_extract(execution_json, '$.delegationWait.version') = 1
