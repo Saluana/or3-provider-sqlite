@@ -262,6 +262,11 @@ export class SqliteExternalStorageGenerationCoordinator implements ExternalStora
         })();
     }
 
+    protected claimIdInUse(claimId: string): boolean {
+        return Boolean(this.raw.prepare(`SELECT 1 FROM ${GENERATION_TABLE} WHERE claim_id = ?
+            UNION ALL SELECT 1 FROM ${GENERATION_UPLOAD_TABLE} WHERE claim_id = ?`).get(claimId, claimId));
+    }
+
     async claimGeneration(input: ExternalStorageGenerationKey & { claimId: string; retentionSeconds: number }): Promise<ExternalStorageGenerationClaimResult> {
         const key = this.key(input);
         assertGenerationIdentifier(input.claimId, 'claim');
@@ -274,7 +279,7 @@ export class SqliteExternalStorageGenerationCoordinator implements ExternalStora
             const { reason, lastActivity } = this.eligibility(row, input.retentionSeconds);
             if (reason) return { status: 'blocked', reason };
             const now = this.now();
-            if (this.raw.prepare(`SELECT 1 FROM ${GENERATION_TABLE} WHERE claim_id = ?`).get(input.claimId)) {
+            if (this.claimIdInUse(input.claimId)) {
                 return { status: 'blocked', reason: 'claim_conflict' };
             }
             this.raw.prepare(`UPDATE ${GENERATION_TABLE} SET state = 'claimed', claim_id = ?, claimed_at = ?, last_activity_at = ?

@@ -646,6 +646,11 @@ export function getSqliteDriver(): SqliteDriver {
     return selectedDriver ?? resolveDriver(undefined);
 }
 
+/** An injected handle may itself be the provider's shared connection. */
+export function isSharedSqliteConnection(database: SqliteRawDatabase): boolean {
+    return database === rawDb;
+}
+
 export function isD1Driver(): boolean {
     return getSqliteDriver() === 'd1';
 }

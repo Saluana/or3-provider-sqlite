@@ -183,7 +183,11 @@ export class SqliteExternalStorageGenerationUploadCoordinator extends SqliteExte
                 throw new Error('Storage generation identity or target cannot be reused');
             }
             const head = this.head(key);
-            if (head && (head.storage_provider_id !== this.storageProviderId || head.state !== 'deleted')) {
+            // A ready-only upload has no generation head. Its exact removal is
+            // still pending after the abandonment claim cancels the active hold.
+            if ((head && (head.storage_provider_id !== this.storageProviderId || head.state !== 'deleted')) ||
+                this.raw.prepare(`SELECT 1 FROM ${UPLOADS} WHERE workspace_id = ? AND hash = ? AND state = 'abandon_claimed' LIMIT 1`)
+                    .get(key.workspaceId, key.hash)) {
                 throw new Error('Current storage generation must have confirmed removal before replacement');
             }
             const enrolled = Boolean(this.raw.prepare(`SELECT 1 FROM ${UPLOADS} WHERE workspace_id = ? AND hash = ? LIMIT 1`).get(key.workspaceId, key.hash));
@@ -202,6 +206,11 @@ export class SqliteExternalStorageGenerationUploadCoordinator extends SqliteExte
             if (input.workspaceQuotaBytes !== undefined && projectedBytes > input.workspaceQuotaBytes) {
                 throw new Error('Workspace storage quota exceeded');
             }
+            // Enrollment fences later legacy ledger updates for this digest. Finish
+            // expired holds first so they cannot block workspace sweeps or release.
+            if (!enrolled) this.raw.prepare(`UPDATE upload_intents SET status = 'expired'
+                WHERE workspace_id = ? AND status = 'active' AND expires_at <= ? AND ${generationHashSql('hash')} = ?`)
+                .run(key.workspaceId, now, key.hash);
             this.raw.prepare(`INSERT INTO ${UPLOADS}
                 (intent_id,workspace_id,hash,generation_id,user_id,storage_provider_id,namespace_id,storage_id,mime_type,
                  size_bytes,reserved_bytes,created_at,expires_at,request_ttl,quota_bytes,state)
@@ -358,7 +367,7 @@ export class SqliteExternalStorageGenerationUploadCoordinator extends SqliteExte
                 activity = Math.max(activity, reservation.expires_at);
             }
             if (now < activity || now - activity < input.retentionSeconds) return { status: 'blocked', reason: 'retention' };
-            if (this.raw.prepare(`SELECT 1 FROM ${UPLOADS} WHERE claim_id = ? UNION ALL SELECT 1 FROM ${GENERATION_TABLE} WHERE claim_id = ?`).get(key.claimId, key.claimId)) {
+            if (this.claimIdInUse(key.claimId)) {
                 return { status: 'blocked', reason: 'claim_conflict' };
             }
             if (generation) this.raw.prepare(`UPDATE ${GENERATION_TABLE} SET state = 'claimed', claim_id = ?, claimed_at = ?, last_activity_at = ? WHERE generation_id = ?`)
