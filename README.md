@@ -4,9 +4,9 @@ SQLite sync and workspace store provider for OR3 Chat. Provides a lightweight, s
 
 Requires **Node.js 24.22.1 or newer on the 24.x line**, matching OR3 Chat. Development and CI pin **24.24.0** in `.node-version`.
 
-## 0.0.42 release notes
+## 0.0.43 release notes
 
-History and snapshot pagination now seek into existing indexes. Shared plugin and webhook writes wait for unrelated transactions, and storage cleanup accounts for expired reservations and pending removals. The migration list is unchanged from 0.0.41.
+Sync pushes and cursor updates re-read workspace membership inside the transaction that writes, so a member removed or demoted mid-request gets 403 and nothing is stored. Shared rules for ownership, paging and job eligibility now live in one place, with no change in behavior. The migration list is unchanged from 0.0.42.
 
 ## Test the inbox with a matching OR3 Chat checkout
 
