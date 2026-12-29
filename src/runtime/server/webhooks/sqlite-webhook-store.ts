@@ -7,7 +7,9 @@ import type {
 import {
     getRawDb,
     getSqliteDriver,
+    isSharedSqliteConnection,
     initializeSqliteDb,
+    withNativeConnection,
     type SqliteRawDatabase,
 } from '../db/kysely';
 
@@ -723,7 +725,16 @@ class SqliteWebhookStore implements WebhookStore {
  */
 class LazySqliteWebhookStore implements WebhookStore {
     readonly registrationLimit = 'atomic-v1' as const;
-    constructor(private readonly store: Promise<SqliteWebhookStore>) {}
+    private store?: SqliteWebhookStore;
+    constructor(private readonly database: Promise<SqliteDatabase>) {}
+
+    private async run<T>(operation: (store: SqliteWebhookStore) => Promise<T>): Promise<T> {
+        const db = await this.database;
+        // Store methods perform their SQL synchronously. If another operation
+        // owns a transaction, wait for it before initializing or using the store.
+        const run = () => operation(this.store ??= new SqliteWebhookStore(db));
+        return db.inTransaction === false ? run() : withNativeConnection(run);
+    }
 
     createWebhook(
         webhook: Omit<
@@ -732,7 +743,7 @@ class LazySqliteWebhookStore implements WebhookStore {
         >,
         registrationLimit?: number
     ) {
-        return this.store.then((store) => store.createWebhook(webhook, registrationLimit));
+        return this.run((store) => store.createWebhook(webhook, registrationLimit));
     }
 
     updateWebhook(
@@ -744,23 +755,23 @@ class LazySqliteWebhookStore implements WebhookStore {
             >
         >
     ) {
-        return this.store.then((store) => store.updateWebhook(webhookId, patch));
+        return this.run((store) => store.updateWebhook(webhookId, patch));
     }
 
     deleteWebhook(webhookId: string) {
-        return this.store.then((store) => store.deleteWebhook(webhookId));
+        return this.run((store) => store.deleteWebhook(webhookId));
     }
 
     getWebhook(webhookId: string) {
-        return this.store.then((store) => store.getWebhook(webhookId));
+        return this.run((store) => store.getWebhook(webhookId));
     }
 
     listWebhooks(userId: string, workspaceId: string) {
-        return this.store.then((store) => store.listWebhooks(userId, workspaceId));
+        return this.run((store) => store.listWebhooks(userId, workspaceId));
     }
 
     listAdminWebhooks() {
-        return this.store.then((store) => store.listAdminWebhooks());
+        return this.run((store) => store.listAdminWebhooks());
     }
 
     listWebhooksByEvent(
@@ -768,7 +779,7 @@ class LazySqliteWebhookStore implements WebhookStore {
         scope: WebhookRegistration['scope'],
         workspaceId?: string
     ) {
-        return this.store.then((store) =>
+        return this.run((store) =>
             store.listWebhooksByEvent(eventType, scope, workspaceId)
         );
     }
@@ -776,26 +787,26 @@ class LazySqliteWebhookStore implements WebhookStore {
     listWebhooksByCustomHook(
         hookName: string
     ) {
-        return this.store.then((store) => store.listWebhooksByCustomHook(hookName));
+        return this.run((store) => store.listWebhooksByCustomHook(hookName));
     }
 
     listActiveCustomHookNames() {
-        return this.store.then((store) => store.listActiveCustomHookNames());
+        return this.run((store) => store.listActiveCustomHookNames());
     }
 
     updateWebhookHealth(
         webhookId: string,
         health: WebhookHealth
     ) {
-        return this.store.then((store) => store.updateWebhookHealth(webhookId, health));
+        return this.run((store) => store.updateWebhookHealth(webhookId, health));
     }
 
     disableAllWebhooks(userId: string, workspaceId: string) {
-        return this.store.then((store) => store.disableAllWebhooks(userId, workspaceId));
+        return this.run((store) => store.disableAllWebhooks(userId, workspaceId));
     }
 
     createDeliveryLog(log: Omit<WebhookDeliveryLog, 'id'>) {
-        return this.store.then((store) => store.createDeliveryLog(log));
+        return this.run((store) => store.createDeliveryLog(log));
     }
 
     updateDeliveryLog(
@@ -813,39 +824,39 @@ class LazySqliteWebhookStore implements WebhookStore {
             >
         >
     ) {
-        return this.store.then((store) => store.updateDeliveryLog(logId, patch));
+        return this.run((store) => store.updateDeliveryLog(logId, patch));
     }
 
     getDeliveryLogs(webhookId: string, since: number) {
-        return this.store.then((store) => store.getDeliveryLogs(webhookId, since));
+        return this.run((store) => store.getDeliveryLogs(webhookId, since));
     }
 
     getRecentTerminalDeliveries(webhookId: string, limit: number) {
-        return this.store.then((store) =>
+        return this.run((store) =>
             store.getRecentTerminalDeliveries(webhookId, limit)
         );
     }
 
     claimPendingDeliveries(workerId: string, limit: number) {
-        return this.store.then((store) => store.claimPendingDeliveries(workerId, limit));
+        return this.run((store) => store.claimPendingDeliveries(workerId, limit));
     }
 
     resetStaleInFlightDeliveries(olderThanMs: number) {
-        return this.store.then((store) =>
+        return this.run((store) =>
             store.resetStaleInFlightDeliveries(olderThanMs)
         );
     }
 
     cancelDeliveriesByWebhook(webhookId: string) {
-        return this.store.then((store) => store.cancelDeliveriesByWebhook(webhookId));
+        return this.run((store) => store.cancelDeliveriesByWebhook(webhookId));
     }
 
     deleteDeliveryLogsByWebhook(webhookId: string) {
-        return this.store.then((store) => store.deleteDeliveryLogsByWebhook(webhookId));
+        return this.run((store) => store.deleteDeliveryLogsByWebhook(webhookId));
     }
 
     purgeExpiredLogs(beforeTimestamp: number) {
-        return this.store.then((store) => store.purgeExpiredLogs(beforeTimestamp));
+        return this.run((store) => store.purgeExpiredLogs(beforeTimestamp));
     }
 }
 
@@ -855,6 +866,7 @@ export function createSqliteWebhookStore(
     // Only standalone connections need webhook defaults. The shared provider
     // already applied its configured journal and durability settings.
     if (options.database) {
+        if (isSharedSqliteConnection(options.database)) return new LazySqliteWebhookStore(Promise.resolve(options.database));
         if (getSqliteDriver() !== 'turso') {
             options.database.pragma?.('journal_mode = WAL');
             options.database.pragma?.('synchronous = NORMAL');
@@ -865,6 +877,6 @@ export function createSqliteWebhookStore(
 
     const dbOptions = options.path ? { path: options.path } : undefined;
     return new LazySqliteWebhookStore(
-        initializeSqliteDb(dbOptions).then(() => new SqliteWebhookStore(getRawDb()))
+        initializeSqliteDb(dbOptions).then(() => getRawDb())
     );
 }

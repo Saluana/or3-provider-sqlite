@@ -7,6 +7,8 @@ import type { PluginConnectionStore } from '~~/server/utils/plugins/connections/
 import {
     getRawDb,
     getSqliteDriver,
+    isSharedSqliteConnection,
+    withNativeConnection,
     type SqliteRawDatabase,
 } from '../db/kysely';
 
@@ -88,12 +90,6 @@ class SqlitePluginConnectionStore implements PluginConnectionStore {
     }
 
     #initialize(): void {
-        if (getSqliteDriver() !== 'turso') {
-            this.db.pragma?.('journal_mode = WAL');
-            this.db.pragma?.('synchronous = NORMAL');
-            this.db.pragma?.('foreign_keys = ON');
-        }
-
         this.db.exec?.(`
             CREATE TABLE IF NOT EXISTS plugin_connections (
                 id TEXT PRIMARY KEY,
@@ -286,6 +282,30 @@ class SqlitePluginConnectionStore implements PluginConnectionStore {
 export function createSqlitePluginConnectionStore(
     options: { database?: SqliteDatabase } = {}
 ): PluginConnectionStore {
-    const db = options.database ?? getRawDb();
-    return new SqlitePluginConnectionStore(db);
+    // The shared provider has already applied its configured durability settings.
+    if (options.database && !isSharedSqliteConnection(options.database)) {
+        if (getSqliteDriver() !== 'turso') {
+            options.database.pragma?.('journal_mode = WAL');
+            options.database.pragma?.('synchronous = NORMAL');
+            options.database.pragma?.('foreign_keys = ON');
+        }
+        return new SqlitePluginConnectionStore(options.database);
+    }
+
+    // Never acknowledge a shared write inside another caller's transaction.
+    const db = getRawDb();
+    let store: SqlitePluginConnectionStore | undefined;
+    async function run<T>(operation: (store: SqlitePluginConnectionStore) => Promise<T>): Promise<T> {
+        const execute = () => operation(store ??= new SqlitePluginConnectionStore(db));
+        return db.inTransaction === false ? execute() : withNativeConnection(execute);
+    }
+    return {
+        list: input => run(store => store.list(input)),
+        get: id => run(store => store.get(id)),
+        insert: connection => run(store => store.insert(connection)),
+        update: update => run(store => store.update(update)),
+        delete: id => run(store => store.delete(id)),
+        getTestEvidence: id => run(store => store.getTestEvidence(id)),
+        setTestEvidence: evidence => run(store => store.setTestEvidence(evidence)),
+    };
 }

@@ -91,14 +91,17 @@ export async function maintainEvidence(event: H3Event, workspaceId: string, acti
         'SELECT json_array(clock,hlc,op_id) AS revision FROM tombstones WHERE workspace_id = ? AND table_name = ? AND pk = ?',workspaceId,metadata.table_name,metadata.pk);
     const deletedRevision = tombstone ? JSON.parse(tombstone.revision) as [number,string,string] : undefined;
     if (deletedRevision && (!Number.isSafeInteger(deletedRevision[0]) || deletedRevision[0] < 0 || !deletedRevision[1] || !deletedRevision[2])) throw new Error('Unrepairable deletion revision');
-    const newerDelete = deletedRevision && current &&
+    // A tombstone can win over an older materialized row as well as an absent one.
+    const winningDelete = deletedRevision && (!current ||
         incomingRevisionWins({clock:deletedRevision[0],hlc:deletedRevision[1],opId:deletedRevision[2]},
-            {clock:current.clock,hlc:current.hlc,opId:current.op_id});
-    // Orphan tombstones remain canonical deletion winners. Missing live state
-    // alone does not make their evidence obsolete.
-    const winner = current ?? (deletedRevision ? {clock:deletedRevision[0],hlc:deletedRevision[1],op_id:deletedRevision[2],deleted:1} : undefined);
-    const isDeletion = metadata.op === 'delete' || metadata.kind === 'tombstone';
-    if (!winner || !current && !isDeletion || winner.clock !== metadata.clock || winner.hlc !== metadata.hlc || winner.op_id !== metadata.op_id || newerDelete) {
+            {clock:current.clock,hlc:current.hlc,opId:current.op_id}));
+    const winner = winningDelete
+        ? {clock:deletedRevision[0],hlc:deletedRevision[1],op_id:deletedRevision[2],deleted:1}
+        : current;
+    // Canonical tombstone evidence records deleted_at, not a wire operation.
+    const isDeletion = metadata.op === 'delete' || metadata.kind === 'tombstone' ||
+        (evidence.source === 'canonical' && Object.hasOwn(metadata, 'deleted_at'));
+    if (!winner || (winningDelete && !isDeletion) || winner.clock !== metadata.clock || winner.hlc !== metadata.hlc || winner.op_id !== metadata.op_id) {
         await historyBatch([historyAssertion(historyIncarnation),{sql:"UPDATE sync_unavailable_records SET status = 'superseded' WHERE workspace_id = ? AND id = ? AND status = 'unresolved'",parameters:[workspaceId,evidence.id]}],historyIncarnation);
         return {id:evidence.id,status:'superseded'};
     }
@@ -109,7 +112,9 @@ export async function maintainEvidence(event: H3Event, workspaceId: string, acti
     const clock = nextSyncClock(winner.clock);
     const op: PendingOp = { id:opId,tableName:metadata.table_name,pk:metadata.pk,operation:input.operation === 'delete' ? 'delete' : 'put',
         payload:input.payload,stamp:{clock,hlc:`${Date.now().toString(36)}:000:repair`,opId,deviceId:'server:sync-repair'},createdAt:Date.now(),attempts:0,status:'pending' };
-    const result = await write(event,op,{historyIncarnation,id:evidence.id,workspaceId,table,pk:metadata.pk,...winner,opId:winner.op_id,materialized:!!current,tombstone:tombstone?.revision ?? null});
+    // Advance from the winner, but guard the actual row and tombstone independently.
+    const row = current ?? winner;
+    const result = await write(event,op,{historyIncarnation,id:evidence.id,workspaceId,table,pk:metadata.pk,...row,opId:row.op_id,materialized:!!current,tombstone:tombstone?.revision ?? null});
     if (!result.results[0]?.success || result.results[0]?.applied === false) throw new Error(result.results[0]?.error ?? 'Repair did not win');
     return {id:evidence.id,status:'repaired',opId,serverVersion:result.results[0].serverVersion};
 }
