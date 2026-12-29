@@ -651,6 +651,26 @@ export function isSharedSqliteConnection(database: SqliteRawDatabase): boolean {
     return database === rawDb;
 }
 
+/** Apply standalone durability defaults without touching the shared provider's settings. */
+export function applyStandaloneSqlitePragmas(database: SqliteRawDatabase): void {
+    if (getSqliteDriver() !== 'turso') {
+        database.pragma?.('journal_mode = WAL');
+        database.pragma?.('synchronous = NORMAL');
+        database.pragma?.('foreign_keys = ON');
+    }
+}
+
+/**
+ * Run a synchronous SQLite store operation on the shared connection, waiting
+ * behind Kysely's connection lock whenever another transaction is active.
+ */
+export async function runOnSharedSqliteConnection<T>(
+    database: SqliteRawDatabase,
+    operation: () => Promise<T>
+): Promise<T> {
+    return database.inTransaction === false ? operation() : withNativeConnection(operation);
+}
+
 export function isD1Driver(): boolean {
     return getSqliteDriver() === 'd1';
 }

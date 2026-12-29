@@ -5,10 +5,10 @@ import type {
 } from '~~/shared/plugins/connections/contracts';
 import type { PluginConnectionStore } from '~~/server/utils/plugins/connections/store/registry';
 import {
+    applyStandaloneSqlitePragmas,
     getRawDb,
-    getSqliteDriver,
     isSharedSqliteConnection,
-    withNativeConnection,
+    runOnSharedSqliteConnection,
     type SqliteRawDatabase,
 } from '../db/kysely';
 
@@ -140,19 +140,15 @@ class SqlitePluginConnectionStore implements PluginConnectionStore {
         readonly workspaceId: string;
         readonly pluginId?: string;
     }): Promise<readonly StoredPluginConnection[]> {
-        const rows = (
-            input.pluginId === undefined
-                ? this.db
-                      .prepare(
-                          `SELECT * FROM plugin_connections WHERE owner_user_id = ? AND workspace_id = ? ORDER BY created_at ASC`
-                      )
-                      .all(input.ownerUserId, input.workspaceId)
-                : this.db
-                      .prepare(
-                          `SELECT * FROM plugin_connections WHERE owner_user_id = ? AND workspace_id = ? AND plugin_id = ? ORDER BY created_at ASC`
-                      )
-                      .all(input.ownerUserId, input.workspaceId, input.pluginId)
-        ) as ConnectionRow[];
+        const pluginClause = input.pluginId === undefined ? '' : ' AND plugin_id = ?';
+        const params = input.pluginId === undefined
+            ? [input.ownerUserId, input.workspaceId]
+            : [input.ownerUserId, input.workspaceId, input.pluginId];
+        const rows = this.db
+            .prepare(
+                `SELECT * FROM plugin_connections WHERE owner_user_id = ? AND workspace_id = ?${pluginClause} ORDER BY created_at ASC`
+            )
+            .all(...params) as ConnectionRow[];
         return rows.map(toConnection);
     }
 
@@ -284,21 +280,15 @@ export function createSqlitePluginConnectionStore(
 ): PluginConnectionStore {
     // The shared provider has already applied its configured durability settings.
     if (options.database && !isSharedSqliteConnection(options.database)) {
-        if (getSqliteDriver() !== 'turso') {
-            options.database.pragma?.('journal_mode = WAL');
-            options.database.pragma?.('synchronous = NORMAL');
-            options.database.pragma?.('foreign_keys = ON');
-        }
+        applyStandaloneSqlitePragmas(options.database);
         return new SqlitePluginConnectionStore(options.database);
     }
 
     // Never acknowledge a shared write inside another caller's transaction.
     const db = getRawDb();
     let store: SqlitePluginConnectionStore | undefined;
-    async function run<T>(operation: (store: SqlitePluginConnectionStore) => Promise<T>): Promise<T> {
-        const execute = () => operation(store ??= new SqlitePluginConnectionStore(db));
-        return db.inTransaction === false ? execute() : withNativeConnection(execute);
-    }
+    const run = <T>(operation: (store: SqlitePluginConnectionStore) => Promise<T>): Promise<T> =>
+        runOnSharedSqliteConnection(db, () => operation(store ??= new SqlitePluginConnectionStore(db)));
     return {
         list: input => run(store => store.list(input)),
         get: id => run(store => store.get(id)),

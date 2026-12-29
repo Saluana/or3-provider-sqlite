@@ -5,15 +5,37 @@ import type {
     WebhookStore,
 } from '~~/server/utils/webhooks/store/types';
 import {
+    applyStandaloneSqlitePragmas,
     getRawDb,
-    getSqliteDriver,
-    isSharedSqliteConnection,
     initializeSqliteDb,
-    withNativeConnection,
+    isSharedSqliteConnection,
+    runOnSharedSqliteConnection,
     type SqliteRawDatabase,
 } from '../db/kysely';
 
 type SqliteDatabase = SqliteRawDatabase;
+type CreateWebhookInput = Omit<
+    WebhookRegistration,
+    'id' | 'health' | 'created_at' | 'updated_at'
+>;
+type WebhookUpdatePatch = Partial<
+    Pick<
+        WebhookRegistration,
+        'url' | 'label' | 'events' | 'custom_hooks' | 'enabled' | 'workspace_id'
+    >
+>;
+type DeliveryLogUpdatePatch = Partial<
+    Pick<
+        WebhookDeliveryLog,
+        | 'status'
+        | 'http_status'
+        | 'error_message'
+        | 'response_body'
+        | 'duration_ms'
+        | 'next_retry_at'
+        | 'attempt'
+    >
+>;
 
 type WebhookRow = {
     id: string;
@@ -179,11 +201,20 @@ class SqliteWebhookStore implements WebhookStore {
         `);
     }
 
+    private insertCustomHooks(webhookId: string, hooks: readonly string[]): void {
+        const insertCustomHook = this.db.prepare(
+            `
+            INSERT OR IGNORE INTO webhook_custom_hooks (webhook_id, hook_name)
+            VALUES (?, ?)
+        `
+        );
+        for (const hookName of hooks) {
+            insertCustomHook.run(webhookId, hookName);
+        }
+    }
+
     async createWebhook(
-        webhook: Omit<
-            WebhookRegistration,
-            'id' | 'health' | 'created_at' | 'updated_at'
-        >,
+        webhook: CreateWebhookInput,
         registrationLimit?: number
     ): Promise<WebhookRegistration> {
         const now = Date.now();
@@ -229,15 +260,7 @@ class SqliteWebhookStore implements WebhookStore {
                     row.updated_at
                 );
 
-            const insertCustomHook = this.db.prepare(
-                `
-                INSERT OR IGNORE INTO webhook_custom_hooks (webhook_id, hook_name)
-                VALUES (?, ?)
-            `
-            );
-            for (const hookName of row.custom_hooks) {
-                insertCustomHook.run(row.id, hookName);
-            }
+            this.insertCustomHooks(row.id, row.custom_hooks);
         });
 
         create.immediate();
@@ -246,12 +269,7 @@ class SqliteWebhookStore implements WebhookStore {
 
     async updateWebhook(
         webhookId: string,
-        patch: Partial<
-            Pick<
-                WebhookRegistration,
-                'url' | 'label' | 'events' | 'custom_hooks' | 'enabled' | 'workspace_id'
-            >
-        >
+        patch: WebhookUpdatePatch
     ): Promise<WebhookRegistration> {
         const update = this.db.transaction(() => {
             const current = this.readWebhook(webhookId);
@@ -294,15 +312,7 @@ class SqliteWebhookStore implements WebhookStore {
                 this.db
                     .prepare('DELETE FROM webhook_custom_hooks WHERE webhook_id = ?')
                     .run(webhookId);
-                const insertCustomHook = this.db.prepare(
-                    `
-                    INSERT OR IGNORE INTO webhook_custom_hooks (webhook_id, hook_name)
-                    VALUES (?, ?)
-                `
-                );
-                for (const hookName of next.custom_hooks) {
-                    insertCustomHook.run(webhookId, hookName);
-                }
+                this.insertCustomHooks(webhookId, next.custom_hooks);
             }
             return next;
         });
@@ -364,55 +374,34 @@ class SqliteWebhookStore implements WebhookStore {
         scope: 'user' | 'admin',
         workspaceId?: string
     ): Promise<WebhookRegistration[]> {
-        const eventQuery = `
-            EXISTS (
-                SELECT 1
-                FROM json_each(
-                    CASE
-                        WHEN json_valid(events) THEN events
-                        ELSE '[]'
-                    END
-                )
-                WHERE json_each.value = ?
-            )
-        `;
-
-        let rows: WebhookRow[];
-        if (!workspaceId) {
-            if (scope === 'user') {
-                return [];
-            }
-
-            rows = this.db
-                .prepare(
-                    `
-                    SELECT * FROM webhook_registrations
-                    WHERE scope = ? AND enabled = 1 AND ${eventQuery}
-                      AND workspace_id IS NULL
-                `
-                )
-                .all(scope, eventType) as WebhookRow[];
-        } else if (scope === 'admin') {
-            rows = this.db
-                .prepare(
-                    `
-                    SELECT * FROM webhook_registrations
-                    WHERE scope = ? AND enabled = 1 AND ${eventQuery}
-                      AND (workspace_id IS NULL OR workspace_id = ?)
-                `
-                )
-                .all(scope, eventType, workspaceId) as WebhookRow[];
-        } else {
-            rows = this.db
-                .prepare(
-                    `
-                    SELECT * FROM webhook_registrations
-                    WHERE scope = ? AND enabled = 1 AND ${eventQuery}
-                      AND workspace_id = ?
-                `
-                )
-                .all(scope, eventType, workspaceId) as WebhookRow[];
+        if (!workspaceId && scope === 'user') {
+            return [];
         }
+        const workspaceClause = !workspaceId
+            ? 'workspace_id IS NULL'
+            : scope === 'admin'
+              ? '(workspace_id IS NULL OR workspace_id = ?)'
+              : 'workspace_id = ?';
+        const params = workspaceId ? [scope, eventType, workspaceId] : [scope, eventType];
+        const rows = this.db
+            .prepare(
+                `
+                SELECT * FROM webhook_registrations
+                WHERE scope = ? AND enabled = 1
+                  AND EXISTS (
+                      SELECT 1
+                      FROM json_each(
+                          CASE
+                              WHEN json_valid(events) THEN events
+                              ELSE '[]'
+                          END
+                      )
+                      WHERE json_each.value = ?
+                  )
+                  AND ${workspaceClause}
+            `
+            )
+            .all(...params) as WebhookRow[];
 
         return rows.map(toWebhookRegistration);
     }
@@ -517,18 +506,7 @@ class SqliteWebhookStore implements WebhookStore {
 
     async updateDeliveryLog(
         logId: string,
-        patch: Partial<
-            Pick<
-                WebhookDeliveryLog,
-                | 'status'
-                | 'http_status'
-                | 'error_message'
-                | 'response_body'
-                | 'duration_ms'
-                | 'next_retry_at'
-                | 'attempt'
-            >
-        >
+        patch: DeliveryLogUpdatePatch
     ): Promise<void> {
         const current = this.db
             .prepare('SELECT * FROM webhook_delivery_logs WHERE id = ?')
@@ -730,31 +708,14 @@ class LazySqliteWebhookStore implements WebhookStore {
 
     private async run<T>(operation: (store: SqliteWebhookStore) => Promise<T>): Promise<T> {
         const db = await this.database;
-        // Store methods perform their SQL synchronously. If another operation
-        // owns a transaction, wait for it before initializing or using the store.
-        const run = () => operation(this.store ??= new SqliteWebhookStore(db));
-        return db.inTransaction === false ? run() : withNativeConnection(run);
+        return runOnSharedSqliteConnection(db, () => operation(this.store ??= new SqliteWebhookStore(db)));
     }
 
-    createWebhook(
-        webhook: Omit<
-            WebhookRegistration,
-            'id' | 'health' | 'created_at' | 'updated_at'
-        >,
-        registrationLimit?: number
-    ) {
+    createWebhook(webhook: CreateWebhookInput, registrationLimit?: number) {
         return this.run((store) => store.createWebhook(webhook, registrationLimit));
     }
 
-    updateWebhook(
-        webhookId: string,
-        patch: Partial<
-            Pick<
-                WebhookRegistration,
-                'url' | 'label' | 'events' | 'custom_hooks' | 'enabled' | 'workspace_id'
-            >
-        >
-    ) {
+    updateWebhook(webhookId: string, patch: WebhookUpdatePatch) {
         return this.run((store) => store.updateWebhook(webhookId, patch));
     }
 
@@ -809,21 +770,7 @@ class LazySqliteWebhookStore implements WebhookStore {
         return this.run((store) => store.createDeliveryLog(log));
     }
 
-    updateDeliveryLog(
-        logId: string,
-        patch: Partial<
-            Pick<
-                WebhookDeliveryLog,
-                | 'status'
-                | 'http_status'
-                | 'error_message'
-                | 'response_body'
-                | 'duration_ms'
-                | 'next_retry_at'
-                | 'attempt'
-            >
-        >
-    ) {
+    updateDeliveryLog(logId: string, patch: DeliveryLogUpdatePatch) {
         return this.run((store) => store.updateDeliveryLog(logId, patch));
     }
 
@@ -867,11 +814,7 @@ export function createSqliteWebhookStore(
     // already applied its configured journal and durability settings.
     if (options.database) {
         if (isSharedSqliteConnection(options.database)) return new LazySqliteWebhookStore(Promise.resolve(options.database));
-        if (getSqliteDriver() !== 'turso') {
-            options.database.pragma?.('journal_mode = WAL');
-            options.database.pragma?.('synchronous = NORMAL');
-            options.database.pragma?.('foreign_keys = ON');
-        }
+        applyStandaloneSqlitePragmas(options.database);
         return new SqliteWebhookStore(options.database);
     }
 
