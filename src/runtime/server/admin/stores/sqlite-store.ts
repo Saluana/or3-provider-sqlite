@@ -1,5 +1,5 @@
 import { createError } from 'h3';
-import { sql } from 'kysely';
+import { sql, type Transaction } from 'kysely';
 import type {
     AdminUserInfo,
     AdminUserStore,
@@ -8,6 +8,7 @@ import type {
     WorkspaceSummary,
 } from '~~/server/admin/stores/types';
 import { getSqliteDb } from '../../db/kysely';
+import type { Or3SqliteDb } from '../../db/schema';
 import { SqliteExternalStorageGenerationCoordinator } from '../../storage/sqlite-generation-coordinator';
 
 /** Rows store unix seconds; `createdAt` fields handed to the admin UI are milliseconds. */
@@ -43,6 +44,62 @@ function escapeLike(value: string): string {
 function userMatches(query: string) {
     const pattern = `%${escapeLike(query)}%`;
     return sql<boolean>`(email LIKE ${pattern} ESCAPE '\\' OR display_name LIKE ${pattern} ESCAPE '\\' OR id LIKE ${pattern} ESCAPE '\\')`;
+}
+
+const WORKSPACE_SUMMARY_COLUMNS = [
+    'workspaces.id as id',
+    'workspaces.name as name',
+    'workspaces.description as description',
+    'workspaces.created_at as created_at',
+    'workspaces.deleted as deleted',
+    'workspaces.deleted_at as deleted_at',
+    'workspaces.owner_user_id as owner_user_id',
+    'owners.email as owner_email',
+] as const;
+
+type WorkspaceSummaryRow = {
+    id: string;
+    name: string;
+    description: string | null;
+    created_at: number;
+    deleted: number;
+    deleted_at: number | null;
+    owner_user_id: string | null;
+    owner_email: string | null;
+};
+
+function toWorkspaceSummary(row: WorkspaceSummaryRow, memberCount: number): WorkspaceSummary {
+    return {
+        id: row.id,
+        name: row.name,
+        description: row.description ?? undefined,
+        createdAt: row.created_at * 1000,
+        deleted: row.deleted === 1,
+        deletedAt: row.deleted_at ?? undefined,
+        ownerUserId: row.owner_user_id ?? undefined,
+        ownerEmail: row.owner_email ?? undefined,
+        memberCount,
+    };
+}
+
+async function searchUsersByQuery(input: { query: string; limit?: number }) {
+    const query = input.query.trim();
+    const limit = Math.max(1, Math.min(input.limit ?? 20, 100));
+
+    if (!query) return [];
+
+    const rows = await getSqliteDb()
+        .selectFrom('users')
+        .select(['id', 'email', 'display_name'])
+        .where(userMatches(query))
+        .limit(limit)
+        .execute();
+
+    return rows.map((row) => ({
+        userId: row.id,
+        email: row.email ?? undefined,
+        displayName: row.display_name ?? undefined,
+    }));
 }
 
 function encodeCursor(createdAt: number, id: string): string {
@@ -245,6 +302,44 @@ class SqliteWorkspaceAccessStore implements WorkspaceAccessStore {
         return createError({ statusCode: 404, statusMessage: 'Send a team invite so this person can register.' });
     }
 
+    private async ensureRemainingOwner(
+        tx: Transaction<Or3SqliteDb>,
+        workspaceId: string,
+        userId: string,
+        action: 'demote' | 'remove'
+    ): Promise<void> {
+        const lastOwnerMessage =
+            action === 'demote'
+                ? 'Cannot demote the last workspace owner. Transfer ownership first.'
+                : 'Cannot remove the last workspace owner. Transfer ownership first.';
+        const owners = await tx
+            .selectFrom('workspace_members')
+            .select('user_id')
+            .where('workspace_id', '=', workspaceId)
+            .where('role', '=', 'owner')
+            .execute();
+        if (owners.length <= 1) {
+            throw new Error(lastOwnerMessage);
+        }
+
+        const workspace = await tx
+            .selectFrom('workspaces')
+            .select('owner_user_id')
+            .where('id', '=', workspaceId)
+            .executeTakeFirst();
+        if (workspace?.owner_user_id === userId) {
+            const replacement = owners.find((owner) => owner.user_id !== userId);
+            if (!replacement) {
+                throw new Error(lastOwnerMessage);
+            }
+            await tx
+                .updateTable('workspaces')
+                .set({ owner_user_id: replacement.user_id })
+                .where('id', '=', workspaceId)
+                .execute();
+        }
+    }
+
     async setMemberRole(input: {
         workspaceId: string;
         userId: string;
@@ -262,38 +357,7 @@ class SqliteWorkspaceAccessStore implements WorkspaceAccessStore {
             }
 
             if (member.role === 'owner' && input.role !== 'owner') {
-                const owners = await tx
-                    .selectFrom('workspace_members')
-                    .select('user_id')
-                    .where('workspace_id', '=', input.workspaceId)
-                    .where('role', '=', 'owner')
-                    .execute();
-                if (owners.length <= 1) {
-                    throw new Error(
-                        'Cannot demote the last workspace owner. Transfer ownership first.'
-                    );
-                }
-
-                const workspace = await tx
-                    .selectFrom('workspaces')
-                    .select('owner_user_id')
-                    .where('id', '=', input.workspaceId)
-                    .executeTakeFirst();
-                if (workspace?.owner_user_id === input.userId) {
-                    const replacement = owners.find(
-                        (owner) => owner.user_id !== input.userId
-                    );
-                    if (!replacement) {
-                        throw new Error(
-                            'Cannot demote the last workspace owner. Transfer ownership first.'
-                        );
-                    }
-                    await tx
-                        .updateTable('workspaces')
-                        .set({ owner_user_id: replacement.user_id })
-                        .where('id', '=', input.workspaceId)
-                        .execute();
-                }
+                await this.ensureRemainingOwner(tx, input.workspaceId, input.userId, 'demote');
             }
 
             await tx
@@ -318,38 +382,7 @@ class SqliteWorkspaceAccessStore implements WorkspaceAccessStore {
             }
 
             if (member.role === 'owner') {
-                const owners = await tx
-                    .selectFrom('workspace_members')
-                    .select('user_id')
-                    .where('workspace_id', '=', input.workspaceId)
-                    .where('role', '=', 'owner')
-                    .execute();
-                if (owners.length <= 1) {
-                    throw new Error(
-                        'Cannot remove the last workspace owner. Transfer ownership first.'
-                    );
-                }
-
-                const workspace = await tx
-                    .selectFrom('workspaces')
-                    .select('owner_user_id')
-                    .where('id', '=', input.workspaceId)
-                    .executeTakeFirst();
-                if (workspace?.owner_user_id === input.userId) {
-                    const replacement = owners.find(
-                        (owner) => owner.user_id !== input.userId
-                    );
-                    if (!replacement) {
-                        throw new Error(
-                            'Cannot remove the last workspace owner. Transfer ownership first.'
-                        );
-                    }
-                    await tx
-                        .updateTable('workspaces')
-                        .set({ owner_user_id: replacement.user_id })
-                        .where('id', '=', input.workspaceId)
-                        .execute();
-                }
+                await this.ensureRemainingOwner(tx, input.workspaceId, input.userId, 'remove');
             }
 
             await tx
@@ -376,16 +409,7 @@ class SqliteWorkspaceAccessStore implements WorkspaceAccessStore {
         let itemsQuery = this.db
             .selectFrom('workspaces')
             .leftJoin('users as owners', 'owners.id', 'workspaces.owner_user_id')
-            .select([
-                'workspaces.id as id',
-                'workspaces.name as name',
-                'workspaces.description as description',
-                'workspaces.created_at as created_at',
-                'workspaces.deleted as deleted',
-                'workspaces.deleted_at as deleted_at',
-                'workspaces.owner_user_id as owner_user_id',
-                'owners.email as owner_email',
-            ]);
+            .select(WORKSPACE_SUMMARY_COLUMNS);
 
         if (!includeDeleted) {
             totalQuery = totalQuery.where('workspaces.deleted', '=', 0);
@@ -434,17 +458,7 @@ class SqliteWorkspaceAccessStore implements WorkspaceAccessStore {
 
         return {
             total,
-            items: rows.map((row) => ({
-                id: row.id,
-                name: row.name,
-                description: row.description ?? undefined,
-                createdAt: row.created_at * 1000,
-                deleted: row.deleted === 1,
-                deletedAt: row.deleted_at ?? undefined,
-                ownerUserId: row.owner_user_id ?? undefined,
-                ownerEmail: row.owner_email ?? undefined,
-                memberCount: countMap.get(row.id) ?? 0,
-            })),
+            items: rows.map((row) => toWorkspaceSummary(row, countMap.get(row.id) ?? 0)),
         };
     }
 
@@ -452,16 +466,7 @@ class SqliteWorkspaceAccessStore implements WorkspaceAccessStore {
         const row = await this.db
             .selectFrom('workspaces')
             .leftJoin('users as owners', 'owners.id', 'workspaces.owner_user_id')
-            .select([
-                'workspaces.id as id',
-                'workspaces.name as name',
-                'workspaces.description as description',
-                'workspaces.created_at as created_at',
-                'workspaces.deleted as deleted',
-                'workspaces.deleted_at as deleted_at',
-                'workspaces.owner_user_id as owner_user_id',
-                'owners.email as owner_email',
-            ])
+            .select(WORKSPACE_SUMMARY_COLUMNS)
             .where('workspaces.id', '=', input.workspaceId)
             .executeTakeFirst();
 
@@ -473,17 +478,7 @@ class SqliteWorkspaceAccessStore implements WorkspaceAccessStore {
             .where('workspace_id', '=', input.workspaceId)
             .executeTakeFirstOrThrow();
 
-        return {
-            id: row.id,
-            name: row.name,
-            description: row.description ?? undefined,
-            createdAt: row.created_at * 1000,
-            deleted: row.deleted === 1,
-            deletedAt: row.deleted_at ?? undefined,
-            ownerUserId: row.owner_user_id ?? undefined,
-            ownerEmail: row.owner_email ?? undefined,
-            memberCount: Number(memberCountRow.count ?? 0),
-        };
+        return toWorkspaceSummary(row, Number(memberCountRow.count ?? 0));
     }
 
     async createWorkspace(input: {
@@ -640,23 +635,7 @@ class SqliteWorkspaceAccessStore implements WorkspaceAccessStore {
     }
 
     async searchUsers(input: { query: string; limit?: number }) {
-        const query = input.query.trim();
-        const limit = Math.max(1, Math.min(input.limit ?? 20, 100));
-
-        if (!query) return [];
-
-        const rows = await this.db
-            .selectFrom('users')
-            .select(['id', 'email', 'display_name'])
-            .where(userMatches(query))
-            .limit(limit)
-            .execute();
-
-        return rows.map((row) => ({
-            userId: row.id,
-            email: row.email ?? undefined,
-            displayName: row.display_name ?? undefined,
-        }));
+        return searchUsersByQuery(input);
     }
 }
 
@@ -795,23 +774,7 @@ class SqliteAdminUserStore implements AdminUserStore {
     }
 
     async searchUsers(input: { query: string; limit?: number }) {
-        const query = input.query.trim();
-        const limit = Math.max(1, Math.min(input.limit ?? 20, 100));
-
-        if (!query) return [];
-
-        const rows = await this.db
-            .selectFrom('users')
-            .select(['id', 'email', 'display_name'])
-            .where(userMatches(query))
-            .limit(limit)
-            .execute();
-
-        return rows.map((row) => ({
-            userId: row.id,
-            email: row.email ?? undefined,
-            displayName: row.display_name ?? undefined,
-        }));
+        return searchUsersByQuery(input);
     }
 }
 

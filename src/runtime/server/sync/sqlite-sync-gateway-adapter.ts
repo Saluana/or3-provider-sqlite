@@ -415,6 +415,129 @@ function admissionReceiptId(actor: CanonicalHistoryActor,
         identity.admissionId, identity.generationId, identity.threadId, identity.messageId])).digest('hex');
 }
 
+function admissionFingerprint(admission: ChatGenerationAdmissionEnvelope): string {
+    return createHash('sha256').update(stableJson(admission)).digest('hex');
+}
+
+function allocateWorkspaceVersions(
+    raw: ReturnType<typeof getRawDb>,
+    workspaceId: string,
+    count: number
+): { baseVersion: number; finalVersion: number } {
+    const counter = raw
+        .prepare('SELECT value FROM server_version_counter WHERE workspace_id = ?')
+        .get(workspaceId) as { value: number } | undefined;
+    const baseVersion = counter?.value ?? 0;
+    const finalVersion = safeVersionEnd(baseVersion, count);
+    raw.prepare(
+        `INSERT INTO server_version_counter (workspace_id, value) VALUES (?, ?)
+         ON CONFLICT(workspace_id) DO UPDATE SET value = excluded.value`
+    ).run(workspaceId, finalVersion);
+    return { baseVersion, finalVersion };
+}
+
+function insertBackgroundChangeLog(
+    raw: ReturnType<typeof getRawDb>,
+    entry: {
+        workspaceId: string;
+        serverVersion: number;
+        tableName: string;
+        pk: string;
+        payloadJson: string;
+        clock: number;
+        hlc: string;
+        deviceId: string;
+        opId: string;
+        now: number;
+    }
+): void {
+    raw.prepare(
+        `INSERT INTO change_log
+         (id, workspace_id, server_version, table_name, pk, op, payload_json,
+          clock, hlc, device_id, op_id, created_at)
+         VALUES (?, ?, ?, ?, ?, 'put', ?, ?, ?, ?, ?, ?)`
+    ).run(
+        uid(),
+        entry.workspaceId,
+        entry.serverVersion,
+        entry.tableName,
+        entry.pk,
+        entry.payloadJson,
+        entry.clock,
+        entry.hlc,
+        entry.deviceId,
+        entry.opId,
+        entry.now
+    );
+}
+
+function assertValidSyncRetention(retentionSeconds: number): void {
+    if (
+        !Number.isSafeInteger(retentionSeconds) ||
+        retentionSeconds < MIN_SYNC_RETENTION_SECONDS ||
+        retentionSeconds > MAX_SYNC_RETENTION_SECONDS
+    ) {
+        throw createError({ statusCode: 400, statusMessage: 'Invalid sync retention window' });
+    }
+}
+
+const SNAPSHOT_HEADER_SQL = `
+    SELECT id, workspace_id, high_watermark, tables_json, expires_at
+    FROM sync_snapshots
+    WHERE id = ?
+`;
+
+function parseSnapshotPageToken(pageToken: string): SnapshotPageToken {
+    if (pageToken.length > MAX_SYNC_SNAPSHOT_TOKEN_LENGTH) {
+        throw createError({
+            statusCode: 400,
+            statusMessage: 'Invalid snapshot page token',
+        });
+    }
+    return decodeSnapshotPageToken(pageToken);
+}
+
+function assertValidSnapshotHeader(
+    existing: SnapshotHeaderRow,
+    workspaceId: string,
+    snapshotUserId: string | undefined,
+    tables: string[] | undefined,
+    retainedFiles: boolean
+): void {
+    if (existing.workspace_id !== workspaceId) {
+        throw createError({
+            statusCode: 403,
+            statusMessage: 'Forbidden',
+        });
+    }
+    assertSnapshotOwner(existing.id, snapshotUserId);
+    if (
+        tables &&
+        existing.tables_json !== JSON.stringify(normalizeSnapshotTables(tables))
+    ) {
+        throw createError({
+            statusCode: 400,
+            statusMessage: 'Snapshot table filter cannot change between pages',
+        });
+    }
+    if (existing.id.startsWith('backup:') !== retainedFiles) {
+        throw createError({ statusCode: 400, statusMessage: 'Snapshot mode cannot change between pages' });
+    }
+}
+
+function snapshotSizesSql(selectionClause: string): string {
+    return `SELECT coalesce(length(cast(payload_json as blob)), 0) AS payload_bytes, ${SNAPSHOT_METADATA_BYTES} AS metadata_bytes ${selectionClause}`;
+}
+
+function snapshotRowsSql(selectionClause: string): string {
+    return `SELECT ${boundedSyncMetadata('table_name')} AS table_name, ${boundedSyncMetadata('pk')} AS pk, ${boundedSyncMetadata('kind')} AS kind,
+            ${boundedSyncPayload('payload_json')} AS payload_json, length(cast(payload_json AS blob)) AS payload_bytes,
+            ${SNAPSHOT_METADATA_BYTES} AS metadata_bytes,
+            hex(cast(${boundedSyncMetadata('pk')} AS blob)) AS pk_hex, hex(cast(${boundedSyncMetadata('table_name')} AS blob)) AS table_hex,
+            CASE WHEN table_name = 'notifications' AND kind = 'row' THEN ${notificationOwnerSql('coalesce(source_payload_json,payload_json)')} END AS notification_owner,
+            ${boundedSyncMetadata('clock',SNAPSHOT_METADATA_BYTES)} AS clock, ${boundedSyncMetadata('hlc',SNAPSHOT_METADATA_BYTES)} AS hlc, ${boundedSyncMetadata('op_id',SNAPSHOT_METADATA_BYTES)} AS op_id, ${boundedSyncMetadata('server_deleted_at',SNAPSHOT_METADATA_BYTES)} AS server_deleted_at ${selectionClause}`;
+}
+
 function backgroundHistoryOpId(
     admission: Pick<ChatGenerationAdmissionEnvelope, 'workspaceId' | 'generationId'>,
     stage: 'thread' | 'user' | 'assistant' | 'finalize'
@@ -1357,7 +1480,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
             // the complete original envelope for their fingerprint to match.
             const legacyWriteReplay = admission && role !== 'viewer' && !receipt.id.startsWith('admission:');
             if (receipt.id !== admissionReceiptId(actor, identity) && !legacyWriteReplay) return false;
-            if (admission && receipt.fingerprint !== createHash('sha256').update(stableJson(admission)).digest('hex'))
+            if (admission && receipt.fingerprint !== admissionFingerprint(admission))
                 throw Object.assign(new Error('Conflicting background admission replay'), { code: 'CONFLICT' });
             return true;
         })());
@@ -1372,9 +1495,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
             throw Object.assign(new Error('Invalid background history workspace'), { code: 'VALIDATION_ERROR' });
         }
         const raw = getRawDb();
-        const fingerprint = createHash('sha256')
-            .update(stableJson(admission))
-            .digest('hex');
+        const fingerprint = admissionFingerprint(admission);
         const hookEmissions: HookEmission[] = [];
         const result = await withNativeConnection(() => raw.transaction(() => {
             this.assertCanonicalActor(actor);
@@ -1452,16 +1573,9 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                 return prepareSyncWrite({ tableName: entry.table, pk: entry.record.id, operation: 'put', payload,
                     stamp: { clock: entry.record.clock, hlc, opId, deviceId: backgroundHistoryDeviceId(admission.generationId) } });
             });
-            const counter = raw
-                .prepare('SELECT value FROM server_version_counter WHERE workspace_id = ?')
-                .get(admission.workspaceId) as { value: number } | undefined;
-            const baseVersion = counter?.value ?? 0;
-            const finalVersion = safeVersionEnd(baseVersion, records.length);
-            raw.prepare(
-                `INSERT INTO server_version_counter (workspace_id, value) VALUES (?, ?)
-                 ON CONFLICT(workspace_id) DO UPDATE SET value = excluded.value`
-            ).run(admission.workspaceId, finalVersion);
+            const { baseVersion, finalVersion } = allocateWorkspaceVersions(raw, admission.workspaceId, records.length);
             const now = nowEpoch();
+            const deviceId = backgroundHistoryDeviceId(admission.generationId);
             records.forEach((entry, index) => {
                 const { stamp: { opId, hlc }, payload } = prepared[index]!;
                 const tombstone = raw.prepare(
@@ -1479,17 +1593,18 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                     throw Object.assign(new Error('Background history record was superseded'), { code: 'SUPERSEDED' });
                 }
                 const payloadJson = JSON.stringify(payload);
-                const version = baseVersion + index + 1;
-                raw.prepare(
-                    `INSERT INTO change_log
-                     (id, workspace_id, server_version, table_name, pk, op, payload_json,
-                      clock, hlc, device_id, op_id, created_at)
-                     VALUES (?, ?, ?, ?, ?, 'put', ?, ?, ?, ?, ?, ?)`
-                ).run(
-                    uid(), admission.workspaceId, version, entry.table, entry.record.id,
-                    payloadJson, entry.record.clock, hlc,
-                    backgroundHistoryDeviceId(admission.generationId), opId, now
-                );
+                insertBackgroundChangeLog(raw, {
+                    workspaceId: admission.workspaceId,
+                    serverVersion: baseVersion + index + 1,
+                    tableName: entry.table,
+                    pk: entry.record.id,
+                    payloadJson,
+                    clock: entry.record.clock,
+                    hlc,
+                    deviceId,
+                    opId,
+                    now,
+                });
                 const existing = raw.prepare(`SELECT 1 FROM ${entry.materialized} WHERE workspace_id = ? AND id = ?`)
                     .get(admission.workspaceId, entry.record.id);
                 const materialized = raw.prepare(
@@ -1504,8 +1619,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                      WHERE ${lwwExcludedWins(entry.materialized)}`
                 ).run(
                     entry.record.id, admission.workspaceId, payloadJson,
-                    entry.record.clock, hlc,
-                    backgroundHistoryDeviceId(admission.generationId), opId, now, now
+                    entry.record.clock, hlc, deviceId, opId, now, now
                 );
                 if ((entry.table === 'threads' || entry.record.id !== admission.messageId) && !existing && materialized.changes > 0) {
                     const op = { tableName: entry.table, operation: 'put', pk: entry.record.id, payload } as const;
@@ -1672,33 +1786,28 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
             const prepared = prepareSyncWrite({ tableName: 'messages', pk: admission.messageId, operation: 'put', payload: finalPayload,
                 stamp: { clock: nextClock, hlc, opId, deviceId: backgroundHistoryDeviceId(admission.generationId) } });
             const payloadJson = JSON.stringify(prepared.payload);
-            const counter = raw
-                .prepare('SELECT value FROM server_version_counter WHERE workspace_id = ?')
-                .get(admission.workspaceId) as { value: number } | undefined;
-            const serverVersion = safeVersionEnd(counter?.value ?? 0, 1);
-            raw.prepare(
-                `INSERT INTO server_version_counter (workspace_id, value) VALUES (?, ?)
-                 ON CONFLICT(workspace_id) DO UPDATE SET value = excluded.value`
-            ).run(admission.workspaceId, serverVersion);
+            const { finalVersion: serverVersion } = allocateWorkspaceVersions(raw, admission.workspaceId, 1);
+            const deviceId = backgroundHistoryDeviceId(admission.generationId);
             raw.prepare(
                 `UPDATE s_messages SET data_json = ?, clock = ?, hlc = ?, device_id = ?,
                     op_id = ?, deleted = 0, updated_at = ?
                  WHERE workspace_id = ? AND id = ?`
             ).run(
-                payloadJson, nextClock, hlc,
-                backgroundHistoryDeviceId(admission.generationId), opId, now,
+                payloadJson, nextClock, hlc, deviceId, opId, now,
                 admission.workspaceId, admission.messageId
             );
-            raw.prepare(
-                `INSERT INTO change_log
-                 (id, workspace_id, server_version, table_name, pk, op, payload_json,
-                  clock, hlc, device_id, op_id, created_at)
-                 VALUES (?, ?, ?, 'messages', ?, 'put', ?, ?, ?, ?, ?, ?)`
-            ).run(
-                uid(), admission.workspaceId, serverVersion, admission.messageId,
-                payloadJson, nextClock, hlc,
-                backgroundHistoryDeviceId(admission.generationId), opId, now
-            );
+            insertBackgroundChangeLog(raw, {
+                workspaceId: admission.workspaceId,
+                serverVersion,
+                tableName: 'messages',
+                pk: admission.messageId,
+                payloadJson,
+                clock: nextClock,
+                hlc,
+                deviceId,
+                opId,
+                now,
+            });
             raw.prepare(
                 `INSERT INTO background_generation_receipts
                  (id, workspace_id, generation_id, stage, fingerprint, outcome,
@@ -1716,7 +1825,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         const receipt = raw.prepare(`SELECT fingerprint, outcome FROM background_generation_receipts
             WHERE workspace_id = ? AND generation_id = ? AND stage = 'admission'`)
             .get(admission.workspaceId, admission.generationId) as { fingerprint: string; outcome: string } | undefined;
-        const fingerprint = createHash('sha256').update(stableJson(admission)).digest('hex');
+        const fingerprint = admissionFingerprint(admission);
         const thread = raw.prepare('SELECT deleted FROM s_threads WHERE workspace_id = ? AND id = ?')
             .get(admission.workspaceId, admission.threadId) as { deleted: number } | undefined;
         const assistant = raw.prepare('SELECT data_json, clock, deleted FROM s_messages WHERE workspace_id = ? AND id = ?')
@@ -1774,22 +1883,26 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                     payload: { ...sanitizePayloadForSync('kv', row, 'put'), hlc, op_id: opId },
                     stamp: { clock: row.clock, hlc, opId, deviceId: backgroundHistoryDeviceId(admission.generationId) } });
             });
-            const counter = raw.prepare('SELECT value FROM server_version_counter WHERE workspace_id = ?')
-                .get(admission.workspaceId) as { value: number } | undefined;
-            const baseVersion = counter?.value ?? 0;
-            raw.prepare(`INSERT INTO server_version_counter (workspace_id, value) VALUES (?, ?)
-                ON CONFLICT(workspace_id) DO UPDATE SET value = excluded.value`).run(admission.workspaceId, safeVersionEnd(baseVersion, newRows.length));
+            const { baseVersion } = allocateWorkspaceVersions(raw, admission.workspaceId, newRows.length);
             const now = nowEpoch();
+            const deviceId = backgroundHistoryDeviceId(admission.generationId);
             newRows.forEach((row, index) => {
                 const { stamp: { opId, hlc }, payload } = prepared[index]!;
                 const payloadJson = JSON.stringify(payload);
                 raw.prepare(`INSERT INTO s_kv (id, workspace_id, data_json, clock, hlc, device_id, op_id, deleted, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`).run(row.id, admission.workspaceId, payloadJson, row.clock, hlc,
-                        backgroundHistoryDeviceId(admission.generationId), opId, now, now);
-                raw.prepare(`INSERT INTO change_log (id, workspace_id, server_version, table_name, pk, op, payload_json,
-                    clock, hlc, device_id, op_id, created_at) VALUES (?, ?, ?, 'kv', ?, 'put', ?, ?, ?, ?, ?, ?)`)
-                    .run(uid(), admission.workspaceId, baseVersion + index + 1, row.id, payloadJson, row.clock, hlc,
-                        backgroundHistoryDeviceId(admission.generationId), opId, now);
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`).run(row.id, admission.workspaceId, payloadJson, row.clock, hlc, deviceId, opId, now, now);
+                insertBackgroundChangeLog(raw, {
+                    workspaceId: admission.workspaceId,
+                    serverVersion: baseVersion + index + 1,
+                    tableName: 'kv',
+                    pk: row.id,
+                    payloadJson,
+                    clock: row.clock,
+                    hlc,
+                    deviceId,
+                    opId,
+                    now,
+                });
             });
         }).immediate());
     }
@@ -1953,24 +2066,14 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         input: { workspaceId: string; intentId: string }
     ): Promise<void> {
         await assertWorkspaceScopeAuthorized(event, input.workspaceId);
-        if (isD1Driver()) {
-            const result = await d1Run(
-                `UPDATE upload_intents SET status = 'cancelled', cancelled_at = ?
-                 WHERE id = ? AND workspace_id = ? AND status = 'active'`,
-                nowEpoch(),
-                input.intentId,
-                input.workspaceId
+        const query = `UPDATE upload_intents SET status = 'cancelled', cancelled_at = ?
+             WHERE id = ? AND workspace_id = ? AND status = 'active'`;
+        const changes = isD1Driver()
+            ? (await d1Run(query, nowEpoch(), input.intentId, input.workspaceId)).meta?.changes ?? 0
+            : await withNativeConnection(() =>
+                getRawDb().prepare(query).run(nowEpoch(), input.intentId, input.workspaceId).changes
             );
-            if ((result.meta?.changes ?? 0) !== 1) {
-                throw createError({ statusCode: 409, statusMessage: 'Upload intent is not active' });
-            }
-            return;
-        }
-        const result = await withNativeConnection(() => getRawDb().prepare(`UPDATE upload_intents
-            SET status = 'cancelled', cancelled_at = ?
-            WHERE id = ? AND workspace_id = ? AND status = 'active'`)
-            .run(nowEpoch(), input.intentId, input.workspaceId));
-        if (result.changes !== 1) {
+        if (changes !== 1) {
             throw createError({ statusCode: 409, statusMessage: 'Upload intent is not active' });
         }
     }
@@ -2883,20 +2986,8 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         let totalRecords: number | undefined;
 
         if (input.pageToken) {
-            if (input.pageToken.length > MAX_SYNC_SNAPSHOT_TOKEN_LENGTH) {
-                throw createError({
-                    statusCode: 400,
-                    statusMessage: 'Invalid snapshot page token',
-                });
-            }
-            const token = decodeSnapshotPageToken(input.pageToken);
-            const existing = raw
-                .prepare(`
-                    SELECT id, workspace_id, high_watermark, tables_json, expires_at
-                    FROM sync_snapshots
-                    WHERE id = ?
-                `)
-                .get(token.snapshotId) as SnapshotHeaderRow | undefined;
+            const token = parseSnapshotPageToken(input.pageToken);
+            const existing = raw.prepare(SNAPSHOT_HEADER_SQL).get(token.snapshotId) as SnapshotHeaderRow | undefined;
 
             if (!existing || existing.expires_at <= now) {
                 if (existing) {
@@ -2907,26 +2998,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                     statusMessage: 'Snapshot expired or unavailable',
                 });
             }
-            if (existing.workspace_id !== workspaceId) {
-                throw createError({
-                    statusCode: 403,
-                    statusMessage: 'Forbidden',
-                });
-            }
-            assertSnapshotOwner(existing.id, snapshotUserId);
-            if (
-                input.tables &&
-                existing.tables_json !== JSON.stringify(normalizeSnapshotTables(input.tables))
-            ) {
-                throw createError({
-                    statusCode: 400,
-                    statusMessage: 'Snapshot table filter cannot change between pages',
-                });
-            }
-
-            if (existing.id.startsWith('backup:') !== retainedFiles) {
-                throw createError({ statusCode: 400, statusMessage: 'Snapshot mode cannot change between pages' });
-            }
+            assertValidSnapshotHeader(existing, workspaceId, snapshotUserId, input.tables, retainedFiles);
             header = existing;
             after = token.after;
         } else {
@@ -2949,9 +3021,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                 );
 
                 const counter = raw
-                    .prepare(
-                        'SELECT value FROM server_version_counter WHERE workspace_id = ?'
-                    )
+                    .prepare('SELECT value FROM server_version_counter WHERE workspace_id = ?')
                     .get(workspaceId) as { value: number } | undefined;
                 const highWatermark = counter?.value ?? 0;
                 const tablesJson = JSON.stringify(tables);
@@ -2960,14 +3030,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                     INSERT INTO sync_snapshots (
                         id, workspace_id, high_watermark, tables_json, created_at, expires_at
                     ) VALUES (?, ?, ?, ?, ?, ?)
-                `).run(
-                    snapshotId,
-                    workspaceId,
-                    highWatermark,
-                    tablesJson,
-                    now,
-                    expiresAt
-                );
+                `).run(snapshotId, workspaceId, highWatermark, tablesJson, now, expiresAt);
 
                 if (tables.includes('notifications')) {
                     const evidence = unknownNotificationEvidence(workspaceId);
@@ -2994,15 +3057,10 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         }
 
         const selection = snapshotPageSelection(header.id, after);
-        const sizes = raw.prepare(`SELECT coalesce(length(cast(payload_json as blob)), 0) AS payload_bytes, ${SNAPSHOT_METADATA_BYTES} AS metadata_bytes ${selection.clause}`)
+        const sizes = raw.prepare(snapshotSizesSql(selection.clause))
             .all(...selection.parameters, pageSize + 1) as PayloadSizeRow[];
         const selected = boundedPayloadRowCount(sizes, pageSize);
-        const rows = selected ? raw.prepare(`SELECT ${boundedSyncMetadata('table_name')} AS table_name, ${boundedSyncMetadata('pk')} AS pk, ${boundedSyncMetadata('kind')} AS kind,
-            ${boundedSyncPayload('payload_json')} AS payload_json, length(cast(payload_json AS blob)) AS payload_bytes,
-            ${SNAPSHOT_METADATA_BYTES} AS metadata_bytes,
-            hex(cast(${boundedSyncMetadata('pk')} AS blob)) AS pk_hex, hex(cast(${boundedSyncMetadata('table_name')} AS blob)) AS table_hex,
-            CASE WHEN table_name = 'notifications' AND kind = 'row' THEN ${notificationOwnerSql('coalesce(source_payload_json,payload_json)')} END AS notification_owner,
-            ${boundedSyncMetadata('clock',SNAPSHOT_METADATA_BYTES)} AS clock, ${boundedSyncMetadata('hlc',SNAPSHOT_METADATA_BYTES)} AS hlc, ${boundedSyncMetadata('op_id',SNAPSHOT_METADATA_BYTES)} AS op_id, ${boundedSyncMetadata('server_deleted_at',SNAPSHOT_METADATA_BYTES)} AS server_deleted_at ${selection.clause}`)
+        const rows = selected ? raw.prepare(snapshotRowsSql(selection.clause))
             .all(...selection.parameters, selected) as SnapshotItemRow[] : [];
         // Another WAL writer can evict the immutable capture while this page
         // is being read. Never return an empty final page for a vanished copy.
@@ -3080,11 +3138,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         input: { scope: { workspaceId: string }; retentionSeconds: number }
     ): Promise<void> {
         await assertWorkspaceScopeAuthorized(event, input.scope.workspaceId);
-        if (!Number.isSafeInteger(input.retentionSeconds) ||
-            input.retentionSeconds < MIN_SYNC_RETENTION_SECONDS ||
-            input.retentionSeconds > MAX_SYNC_RETENTION_SECONDS) {
-            throw createError({ statusCode: 400, statusMessage: 'Invalid sync retention window' });
-        }
+        assertValidSyncRetention(input.retentionSeconds);
         if (!canRunSyncHistoryGc()) return;
         const cutoff = nowEpoch() - input.retentionSeconds;
         if (isD1Driver()) {
@@ -3151,11 +3205,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         input: { scope: { workspaceId: string }; retentionSeconds: number }
     ): Promise<void> {
         await assertWorkspaceScopeAuthorized(event, input.scope.workspaceId);
-        if (!Number.isSafeInteger(input.retentionSeconds) ||
-            input.retentionSeconds < MIN_SYNC_RETENTION_SECONDS ||
-            input.retentionSeconds > MAX_SYNC_RETENTION_SECONDS) {
-            throw createError({ statusCode: 400, statusMessage: 'Invalid sync retention window' });
-        }
+        assertValidSyncRetention(input.retentionSeconds);
         if (!canRunSyncHistoryGc()) return;
         const cutoff = nowEpoch() - input.retentionSeconds;
         // Age need not increase with server version (wall clocks can move).
@@ -3169,18 +3219,10 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                 SELECT MIN(last_seen_version) FROM device_cursors WHERE workspace_id = ?
             ), 9223372036854775807)`;
         const workspaceId = input.scope.workspaceId;
-        if (isD1Driver()) {
-            await d1Batch([
-                { sql: 'DELETE FROM device_cursors WHERE workspace_id = ? AND updated_at < ?', parameters: [workspaceId, cutoff] },
-                { sql: deletePrefix, parameters: [workspaceId, workspaceId, cutoff, workspaceId] },
-            ]);
-            return;
-        }
-        const raw = getRawDb();
-        await withNativeConnection(() => raw.transaction(() => {
-            raw.prepare('DELETE FROM device_cursors WHERE workspace_id = ? AND updated_at < ?').run(workspaceId, cutoff);
-            raw.prepare(deletePrefix).run(workspaceId, workspaceId, cutoff, workspaceId);
-        }).immediate());
+        await historyBatch([
+            { sql: 'DELETE FROM device_cursors WHERE workspace_id = ? AND updated_at < ?', parameters: [workspaceId, cutoff] },
+            { sql: deletePrefix, parameters: [workspaceId, workspaceId, cutoff, workspaceId] },
+        ]);
     }
 
     private async reserveUploadIntentInD1(
@@ -3248,37 +3290,15 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         let totalRecords: number | undefined;
 
         if (input.pageToken) {
-            if (input.pageToken.length > MAX_SYNC_SNAPSHOT_TOKEN_LENGTH) {
-                throw createError({ statusCode: 400, statusMessage: 'Invalid snapshot page token' });
-            }
-            const token = decodeSnapshotPageToken(input.pageToken);
-            const [existing] = await d1All<SnapshotHeaderRow>(
-                `SELECT id, workspace_id, high_watermark, tables_json, expires_at
-                 FROM sync_snapshots WHERE id = ?`,
-                token.snapshotId
-            );
+            const token = parseSnapshotPageToken(input.pageToken);
+            const [existing] = await d1All<SnapshotHeaderRow>(SNAPSHOT_HEADER_SQL, token.snapshotId);
             if (!existing || existing.expires_at <= now) {
                 if (existing) {
                     await d1Run('DELETE FROM sync_snapshots WHERE id = ?', existing.id);
                 }
                 throw createError({ statusCode: 410, statusMessage: 'Snapshot expired or unavailable' });
             }
-            if (existing.workspace_id !== workspaceId) {
-                throw createError({ statusCode: 403, statusMessage: 'Forbidden' });
-            }
-            assertSnapshotOwner(existing.id, snapshotUserId);
-            if (
-                input.tables &&
-                existing.tables_json !== JSON.stringify(normalizeSnapshotTables(input.tables))
-            ) {
-                throw createError({
-                    statusCode: 400,
-                    statusMessage: 'Snapshot table filter cannot change between pages',
-                });
-            }
-            if (existing.id.startsWith('backup:') !== retainedFiles) {
-                throw createError({ statusCode: 400, statusMessage: 'Snapshot mode cannot change between pages' });
-            }
+            assertValidSnapshotHeader(existing, workspaceId, snapshotUserId, input.tables, retainedFiles);
             header = existing;
             after = token.after;
         } else {
@@ -3330,30 +3350,15 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                     totalRecords = addSnapshotRecords(totalRecords, result.meta?.changes);
                 }
             }
-            const [created] = await d1All<SnapshotHeaderRow>(
-                `SELECT id, workspace_id, high_watermark, tables_json, expires_at
-                 FROM sync_snapshots WHERE id = ?`,
-                snapshotId
-            );
+            const [created] = await d1All<SnapshotHeaderRow>(SNAPSHOT_HEADER_SQL, snapshotId);
             if (!created) throw createError({ statusCode: 410, statusMessage: 'Snapshot expired or unavailable' });
             header = created;
         }
 
         const selection = snapshotPageSelection(header.id, after);
-        const sizes = await d1All<PayloadSizeRow>(
-            `SELECT coalesce(length(cast(payload_json as blob)), 0) AS payload_bytes, ${SNAPSHOT_METADATA_BYTES} AS metadata_bytes ${selection.clause}`,
-            ...selection.parameters, pageSize + 1
-        );
+        const sizes = await d1All<PayloadSizeRow>(snapshotSizesSql(selection.clause), ...selection.parameters, pageSize + 1);
         const selected = boundedPayloadRowCount(sizes, pageSize);
-        const rows = selected ? await d1All<SnapshotItemRow>(
-            `SELECT ${boundedSyncMetadata('table_name')} AS table_name, ${boundedSyncMetadata('pk')} AS pk, ${boundedSyncMetadata('kind')} AS kind,
-            ${boundedSyncPayload('payload_json')} AS payload_json, length(cast(payload_json AS blob)) AS payload_bytes,
-            ${SNAPSHOT_METADATA_BYTES} AS metadata_bytes,
-            hex(cast(${boundedSyncMetadata('pk')} AS blob)) AS pk_hex, hex(cast(${boundedSyncMetadata('table_name')} AS blob)) AS table_hex,
-            CASE WHEN table_name = 'notifications' AND kind = 'row' THEN ${notificationOwnerSql('coalesce(source_payload_json,payload_json)')} END AS notification_owner,
-            ${boundedSyncMetadata('clock',SNAPSHOT_METADATA_BYTES)} AS clock, ${boundedSyncMetadata('hlc',SNAPSHOT_METADATA_BYTES)} AS hlc, ${boundedSyncMetadata('op_id',SNAPSHOT_METADATA_BYTES)} AS op_id, ${boundedSyncMetadata('server_deleted_at',SNAPSHOT_METADATA_BYTES)} AS server_deleted_at ${selection.clause}`,
-            ...selection.parameters, selected
-        ) : [];
+        const rows = selected ? await d1All<SnapshotItemRow>(snapshotRowsSql(selection.clause), ...selection.parameters, selected) : [];
         // Captures and maintenance can evict a snapshot between these awaited
         // reads. Never acknowledge an incomplete copy as a final page.
         const [retained] = await d1All<{ expires_at: number }>(
@@ -3877,16 +3882,9 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
     }
 
     async listWorkspaceIds(): Promise<string[]> {
-        if (isD1Driver()) {
-            const rows = await d1All<{ id: string }>(
-                'SELECT id FROM workspaces WHERE deleted = 0 ORDER BY id ASC'
-            );
-            return rows.map((row) => row.id);
-        }
-        const raw = getRawDb();
-        const rows = raw.prepare(
+        const rows = await syncRows<{ id: string }>(
             'SELECT id FROM workspaces WHERE deleted = 0 ORDER BY id ASC'
-        ).all() as Array<{ id: string }>;
+        );
         return rows.map((row) => row.id);
     }
 
