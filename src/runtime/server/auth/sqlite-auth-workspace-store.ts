@@ -37,6 +37,53 @@ type TeamInviteIdentity = { provider: string; providerUserId: string; displayNam
 type TeamInviteResult = InviteProvisionResult & {
     personalWorkspace?: { workspaceId: string; workspaceName: string };
 };
+type TeamInviteRow = {
+    id?: string;
+    role: WorkspaceRole;
+    status: 'pending' | 'accepted' | 'revoked' | 'expired';
+    email: string;
+    expires_at: number;
+};
+
+function evaluateTeamInvite(
+    invite: TeamInviteRow,
+    normalizedEmail: string,
+    now: number
+): InviteValidationResult {
+    if (invite.email !== normalizedEmail) {
+        return { ok: false, reason: 'email_mismatch' };
+    }
+    if (invite.status === 'accepted') return { ok: false, reason: 'already_used' };
+    if (invite.status === 'revoked') return { ok: false, reason: 'revoked' };
+    if (invite.status === 'expired' || invite.expires_at <= now) {
+        return { ok: false, reason: 'expired' };
+    }
+    return { ok: true, role: invite.role };
+}
+
+function upsertWorkspaceMembership(
+    raw: ReturnType<typeof getRawDb>,
+    workspaceId: string,
+    userId: string,
+    role: WorkspaceRole,
+    now: number
+): void {
+    const existing = raw
+        .prepare(
+            `SELECT id FROM workspace_members
+             WHERE workspace_id = ? AND user_id = ?
+             LIMIT 1`
+        )
+        .get(workspaceId, userId) as { id: string } | undefined;
+    if (existing) {
+        raw.prepare('UPDATE workspace_members SET role = ? WHERE id = ?').run(role, existing.id);
+    } else {
+        raw.prepare(
+            `INSERT INTO workspace_members (id, workspace_id, user_id, role, created_at)
+             VALUES (?, ?, ?, ?, ?)`
+        ).run(uid(), workspaceId, userId, role, now);
+    }
+}
 
 export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
     constructor() {
@@ -761,38 +808,20 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
         email: string;
         tokenHash: string;
     }): Promise<InviteValidationResult> {
-        if (isD1Driver()) {
-            return this.validateInviteInD1(input);
-        }
-        this.db;
-        const raw = getRawDb();
+        const query = `SELECT role, status, email, expires_at
+             FROM auth_invites
+             WHERE workspace_id = ? AND token_hash = ? AND ${liveInviteWorkspace}
+             LIMIT 1`;
         const now = nowEpoch();
-        const invite = raw
-            .prepare(
-                `SELECT role, status, email, expires_at
-                 FROM auth_invites
-                 WHERE workspace_id = ? AND token_hash = ? AND ${liveInviteWorkspace}
-                 LIMIT 1`
-            )
-            .get(input.workspaceId, input.tokenHash) as
-            | {
-                  role: WorkspaceRole;
-                  status: 'pending' | 'accepted' | 'revoked' | 'expired';
-                  email: string;
-                  expires_at: number;
-              }
-            | undefined;
-
+        let invite: TeamInviteRow | undefined;
+        if (isD1Driver()) {
+            [invite] = await d1All<TeamInviteRow>(query, input.workspaceId, input.tokenHash);
+        } else {
+            this.db;
+            invite = getRawDb().prepare(query).get(input.workspaceId, input.tokenHash) as TeamInviteRow | undefined;
+        }
         if (!invite) return { ok: false, reason: 'not_found' };
-        if (invite.email !== normalizeEmail(input.email)) {
-            return { ok: false, reason: 'email_mismatch' };
-        }
-        if (invite.status === 'accepted') return { ok: false, reason: 'already_used' };
-        if (invite.status === 'revoked') return { ok: false, reason: 'revoked' };
-        if (invite.status === 'expired' || invite.expires_at <= now) {
-            return { ok: false, reason: 'expired' };
-        }
-        return { ok: true, role: invite.role };
+        return evaluateTeamInvite(invite, normalizeEmail(input.email), now);
     }
 
     acceptInviteWithPersonalWorkspace(input: TeamInviteInput & TeamInviteIdentity): Promise<TeamInviteResult> {
@@ -815,29 +844,11 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
                          WHERE workspace_id = ? AND token_hash = ? AND ${liveInviteWorkspace}
                          LIMIT 1`
                     )
-                    .get(input.workspaceId, input.tokenHash) as
-                    | {
-                          id: string;
-                          role: WorkspaceRole;
-                          status: 'pending' | 'accepted' | 'revoked' | 'expired';
-                          email: string;
-                          expires_at: number;
-                      }
-                    | undefined;
+                    .get(input.workspaceId, input.tokenHash) as (TeamInviteRow & { id: string }) | undefined;
 
                 if (!invite) return { ok: false as const, reason: 'not_found' as const };
-                if (invite.email !== normalizedEmail) {
-                    return { ok: false as const, reason: 'email_mismatch' as const };
-                }
-                if (invite.status === 'accepted') {
-                    return { ok: false as const, reason: 'already_used' as const };
-                }
-                if (invite.status === 'revoked') {
-                    return { ok: false as const, reason: 'revoked' as const };
-                }
-                if (invite.status === 'expired' || invite.expires_at <= now) {
-                    return { ok: false as const, reason: 'expired' as const };
-                }
+                const validation = evaluateTeamInvite(invite, normalizedEmail, now);
+                if (!validation.ok) return validation;
                 this.onInviteProvisionStep('invite_validated');
 
                 const existingAccount = raw
@@ -879,24 +890,7 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
                 } else {
                     raw.prepare('UPDATE users SET active_workspace_id = ? WHERE id = ?').run(input.workspaceId, userId);
                 }
-                const existingMembership = raw
-                    .prepare(
-                        `SELECT id FROM workspace_members
-                         WHERE workspace_id = ? AND user_id = ?
-                         LIMIT 1`
-                    )
-                    .get(input.workspaceId, userId) as { id: string } | undefined;
-                if (existingMembership) {
-                    raw.prepare('UPDATE workspace_members SET role = ? WHERE id = ?').run(
-                        invite.role,
-                        existingMembership.id
-                    );
-                } else {
-                    raw.prepare(
-                        `INSERT INTO workspace_members (id, workspace_id, user_id, role, created_at)
-                         VALUES (?, ?, ?, ?, ?)`
-                    ).run(uid(), input.workspaceId, userId, invite.role, now);
-                }
+                upsertWorkspaceMembership(raw, input.workspaceId, userId, invite.role, now);
                 this.onInviteProvisionStep('membership_created');
 
                 const consumed = raw.prepare(
@@ -997,28 +991,7 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
                      WHERE id = ?`
                 ).run(now, input.acceptedUserId, now, invite.id);
 
-                const existingMember = raw
-                    .prepare(
-                        `SELECT id FROM workspace_members
-                         WHERE workspace_id = ? AND user_id = ?
-                         LIMIT 1`
-                    )
-                    .get(input.workspaceId, input.acceptedUserId) as
-                    | { id: string }
-                    | undefined;
-
-                if (existingMember) {
-                    raw.prepare(
-                        `UPDATE workspace_members
-                         SET role = ?
-                         WHERE id = ?`
-                    ).run(invite.role, existingMember.id);
-                } else {
-                    raw.prepare(
-                        `INSERT INTO workspace_members (id, workspace_id, user_id, role, created_at)
-                         VALUES (?, ?, ?, ?, ?)`
-                    ).run(uid(), input.workspaceId, input.acceptedUserId, invite.role, now);
-                }
+                upsertWorkspaceMembership(raw, input.workspaceId, input.acceptedUserId, invite.role, now);
 
                 raw.prepare(
                     `UPDATE users
@@ -1088,38 +1061,6 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
             );
         }
         return { userId: winner.user_id, createdUser: winner.user_id === candidateUserId };
-    }
-
-    private async validateInviteInD1(input: {
-        workspaceId: string;
-        email: string;
-        tokenHash: string;
-    }): Promise<InviteValidationResult> {
-        const now = nowEpoch();
-        const [invite] = await d1All<{
-            role: WorkspaceRole;
-            status: 'pending' | 'accepted' | 'revoked' | 'expired';
-            email: string;
-            expires_at: number;
-        }>(
-            `SELECT role, status, email, expires_at
-             FROM auth_invites
-             WHERE workspace_id = ? AND token_hash = ? AND ${liveInviteWorkspace}
-             LIMIT 1`,
-            input.workspaceId,
-            input.tokenHash
-        );
-
-        if (!invite) return { ok: false, reason: 'not_found' };
-        if (invite.email !== normalizeEmail(input.email)) {
-            return { ok: false, reason: 'email_mismatch' };
-        }
-        if (invite.status === 'accepted') return { ok: false, reason: 'already_used' };
-        if (invite.status === 'revoked') return { ok: false, reason: 'revoked' };
-        if (invite.status === 'expired' || invite.expires_at <= now) {
-            return { ok: false, reason: 'expired' };
-        }
-        return { ok: true, role: invite.role };
     }
 
     private async acceptTeamInviteInD1(
@@ -1194,7 +1135,7 @@ export class SqliteAuthWorkspaceStore implements AuthWorkspaceStore {
             rows = await d1Batch(statements);
         } catch (error) {
             if (!String(error).includes('OR3_TEAM_INVITE_UNAVAILABLE')) throw error;
-            const validation = await this.validateInviteInD1(input);
+            const validation = await this.validateInvite(input);
             return validation.ok ? { ok: false, reason: 'already_used' } : validation;
         }
         const row = rows.at(-1)?.results?.[0] as { userId: string; role: WorkspaceRole } | undefined;
