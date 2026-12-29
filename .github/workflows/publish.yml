@@ -44,7 +44,6 @@ jobs:
           path: ~/.bun/install/cache
           key: bun-clean-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}-${{ env.OR3_CHAT_HOST_REF }}
           restore-keys: bun-clean-v1-${{ runner.os }}-${{ runner.arch }}-
-      - run: npm install --global npm@11
       # copyfile keeps patch-package edits out of Bun's cached package files.
       - run: bun install --frozen-lockfile --backend=copyfile
       - name: Test npm propagation verifier offline
@@ -129,7 +128,7 @@ jobs:
         with:
           node-version: "24.24.0"
           registry-url: https://registry.npmjs.org
-      - run: npm install --global npm@11
+      # Keep this OIDC-authorized job free of runtime npm package installation.
       - name: Publish immutable package
         run: |
           set -euo pipefail
