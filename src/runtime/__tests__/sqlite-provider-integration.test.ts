@@ -8,6 +8,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import type { H3Event } from 'h3';
 import { initializeSqliteDb, destroySqliteDb, _resetForTest } from '../server/db/kysely';
 import { runMigrations } from '../server/db/migrate';
+import { seedMembers } from '../../../test/support/membership';
 import { SqliteAuthWorkspaceStore } from '../server/auth/sqlite-auth-workspace-store';
 import { SqliteSyncGatewayAdapter } from '../server/sync/sqlite-sync-gateway-adapter';
 import { createD1TestDatabase } from '../../../test/support/d1-test-database';
@@ -488,6 +489,7 @@ describe('sqlite provider D1 integration', () => {
         const { workspaceId } = await store.getOrCreateDefaultWorkspace(alice);
         const aliceEvent = makeAuthenticatedEvent(alice, workspaceId);
         const bobEvent = makeAuthenticatedEvent(bob, workspaceId);
+        await seedMembers(workspaceId, bob);
         const now = Math.floor(Date.now() / 1000);
         const makeNote = (userId: string, pk: string, opId = randomUUID()) => ({
             id: randomUUID(),

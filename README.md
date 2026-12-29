@@ -71,6 +71,12 @@ workspaces including deleted ones, plus memberships). They never provision rows.
 "Last contact" is the latest `device_cursors.updated_at` for the user. Hosts that
 predate these reads ignore them.
 
+Sync pushes and cursor updates from a signed-in user re-read workspace membership
+inside the transaction that writes, on native SQLite and D1. A member removed or
+demoted after the host authorized the request gets 403 and nothing is stored.
+Pushes need the owner or editor role; cursors accept viewers. Server jobs without
+a session user stay authorized by the host.
+
 SSR-authenticated deployments also activate SQLite when it is selected only by
 `OR3_LIMITS_ENABLED=true` and `OR3_LIMITS_STORAGE_PROVIDER=sqlite`, independently
 of the account workspace backend.

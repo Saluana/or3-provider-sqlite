@@ -6,6 +6,7 @@ import type { H3Event } from 'h3';
 import type { PendingOp, PushBatch } from '~~/shared/sync/types';
 import { initializeSqliteDb, destroySqliteDb, getRawDb, _resetForTest } from '../server/db/kysely';
 import { runMigrations } from '../server/db/migrate';
+import { seedMembers } from '../../../test/support/membership';
 import { createD1TestDatabase } from '../../../test/support/d1-test-database';
 import { SqliteSyncGatewayAdapter } from '../server/sync/sqlite-sync-gateway-adapter';
 import { readHistoryIncarnation } from '../server/sync/history-incarnation';
@@ -64,6 +65,7 @@ describe.each(['native', 'd1', ...(process.env.OR3_PROJECT_HOST_ROOT ? ['host-ht
     beforeEach(async () => {
         _resetForTest(); if (driver === 'd1') d1 = createD1TestDatabase();
         await runMigrations(await initializeSqliteDb(d1 ? { driver: 'd1', d1Database: d1.database } : { path: ':memory:' }));
+        await seedMembers(scope.workspaceId, 'owner');
         adapter = new SqliteSyncGatewayAdapter(); history = await readHistoryIncarnation();
         if (driver === 'host-http') http = await hostHttp();
     });

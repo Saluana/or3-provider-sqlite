@@ -885,6 +885,33 @@ async function assertWorkspaceScopeAuthorized(
     }
 }
 
+/** Membership is re-read in the transaction that writes, so a member removed
+ * after the host's check cannot commit. Callers without a session user (jobs
+ * and operator repair) are authorized by the host. */
+function liveMemberSql(access: 'read' | 'write'): string {
+    return `SELECT 1 FROM workspace_members m JOIN workspaces w ON w.id = m.workspace_id
+        WHERE m.workspace_id = ? AND m.user_id = ? AND COALESCE(w.deleted, 0) = 0
+            AND m.role IN (${access === 'write' ? "'owner', 'editor'" : "'owner', 'editor', 'viewer'"})`;
+}
+
+function membershipRevoked(): never {
+    throw createError({ statusCode: 403, statusMessage: 'Forbidden' });
+}
+
+function assertLiveMember(
+    raw: Pick<ReturnType<typeof getRawDb>, 'prepare'>, workspaceId: string, userId: string, access: 'read' | 'write',
+): void {
+    if (!raw.prepare(liveMemberSql(access)).get(workspaceId, userId)) membershipRevoked();
+}
+
+/** D1 has no interactive transaction: an invalid JSON path aborts the batch. */
+function liveMemberAssertion(workspaceId: string, userId: string, access: 'read' | 'write'): D1SqlStatement {
+    return {
+        sql: `SELECT json_extract('{}', CASE WHEN EXISTS (${liveMemberSql(access)}) THEN '$' ELSE 'OR3_SYNC_FORBIDDEN' END)`,
+        parameters: [workspaceId, userId],
+    };
+}
+
 function resolveSessionUserId(event: H3Event): string | undefined {
     const context = (event as { context?: Record<string, unknown> }).context;
     if (!context || typeof context !== 'object') {
@@ -2289,6 +2316,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
                 if (!validHistoryIncarnation(current?.incarnation)) throw new Error('Invalid sync history singleton');
                 historyChanged(current.incarnation);
             }
+            if (userId && !repair) assertLiveMember(raw, workspaceId, userId, 'write');
             if (repair) {
                 const assertion = repairAssertion(repair);
                 raw.prepare(assertion.sql).get(...assertion.parameters ?? []);
@@ -3010,6 +3038,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         }
         const raw = getRawDb();
         const update = raw.transaction(() => {
+            assertLiveMember(raw, input.scope.workspaceId, ownerUserId, 'read');
             const current = raw.prepare('SELECT incarnation FROM sync_history WHERE id=1').get() as {incarnation:string}|undefined;
             if(current?.incarnation !== historyIncarnation) {
                 if(!validHistoryIncarnation(current?.incarnation)) throw new Error('Invalid sync history singleton');
@@ -3366,6 +3395,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         }
         const results = await d1Batch([
             historyAssertion(historyIncarnation),
+            liveMemberAssertion(workspaceId, ownerUserId, 'read'),
             {sql:`SELECT json_extract('{}',CASE WHEN ? <= coalesce((SELECT value FROM server_version_counter WHERE workspace_id=?),0)
                 AND ? >= coalesce((SELECT last_seen_version FROM device_cursors WHERE workspace_id=? AND owner_user_id=? AND device_id=?),0)
                 THEN '$' ELSE 'OR3_SYNC_CURSOR_CHANGED' END)`,parameters:[version,workspaceId,version,workspaceId,ownerUserId,deviceId]},
@@ -3379,10 +3409,11 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
             parameters:[uid(),workspaceId,deviceId,ownerUserId,version,now]},
         ]).catch(async error=>{
             if(String(error).includes('OR3_SYNC_HISTORY_CHANGED')) historyChanged(await readHistoryIncarnation());
+            if(String(error).includes('OR3_SYNC_FORBIDDEN')) membershipRevoked();
             if(String(error).includes('OR3_SYNC_CURSOR_CHANGED')) throw createError({statusCode:409,statusMessage:'Device cursor changed concurrently'});
             throw error;
         });
-        if ((results[2]?.meta?.changes ?? 0) !== 1) {
+        if ((results.at(-1)?.meta?.changes ?? 0) !== 1) {
             throw createError({ statusCode: 409, statusMessage: 'Device cursor changed concurrently' });
         }
     }
@@ -3527,6 +3558,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         const now = nowEpoch();
         const statements: D1SqlStatement[] = [historyAssertion(historyIncarnation)];
         if (input.repair) statements.push(repairAssertion(input.repair));
+        else if (userId) statements.push(liveMemberAssertion(workspaceId, userId, 'write'));
         if (input.workspaceItemCapability !== WORKSPACE_ITEM_CAPABILITY) {
             for (const op of uniqueOps) {
                 if (rejected.has(op.stamp.opId) || !['posts', 'projects'].includes(op.tableName)) continue;
@@ -3717,6 +3749,7 @@ export class SqliteSyncGatewayAdapter implements SyncGatewayAdapter {
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             if (message.includes('OR3_SYNC_HISTORY_CHANGED')) historyChanged(await readHistoryIncarnation());
+            if (/JSON path/i.test(message) && message.includes('OR3_SYNC_FORBIDDEN')) membershipRevoked();
             if (/JSON path/i.test(message) && message.includes('OR3_SYNC_VERSION_EXHAUSTED')) {
                 throw Object.assign(new Error('Sync server version exhausted or invalid'), { code: 'VALIDATION_ERROR' });
             }

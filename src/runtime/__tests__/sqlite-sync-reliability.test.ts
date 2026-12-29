@@ -14,6 +14,7 @@ import { createSqliteWorkspaceAccessStore } from '../server/admin/stores/sqlite-
 import { SqliteAuthWorkspaceStore } from '../server/auth/sqlite-auth-workspace-store';
 import { initializeSqliteDb, destroySqliteDb, getRawDb, getSqliteDb } from '../server/db/kysely';
 import { runMigrations } from '../server/db/migrate';
+import { seedMembers } from '../../../test/support/membership';
 import { readHistoryIncarnation } from '../server/sync/history-incarnation';
 import { SqliteSyncGatewayAdapter } from '../server/sync/sqlite-sync-gateway-adapter';
 
@@ -73,6 +74,7 @@ describe.each(['native', 'd1'])('%s sync reliability', driver => {
     beforeEach(async () => {
         if (driver === 'd1') d1 = createD1TestDatabase();
         await setup(':memory:');
+        await seedMembers(scope.workspaceId, 'owner');
     });
 
     it.each([2, 3])('requires a fenced snapshot when physical version %i is missing', async version => {
@@ -148,6 +150,40 @@ describe.each(['native', 'd1'])('%s sync reliability', driver => {
         expect(await rows('SELECT clock FROM tombstones WHERE created_at=deleted_at AND created_at>1')).toEqual([{ clock: 6 }]);
     });
 
+    // Failure: the host authorized the request, then an admin removed the member
+    // before the write committed, and the write still landed.
+    it.each([
+        ['removed', 'DELETE FROM workspace_members'],
+        ['demoted', "UPDATE workspace_members SET role = 'viewer'"],
+        ['left with a deleted workspace', 'UPDATE workspaces SET deleted = 1'],
+    ])('rejects a push from a member %s while it is in flight', async (_label, revoke) => {
+        const before = op('before');
+        await push(before);
+        const pending = push(op('after'), op('before', 2, 'delete'));
+        await Promise.all([run(revoke), expect(pending).rejects.toMatchObject({ statusCode: 403 })]);
+        // Even an exact retry must not replay stored winners to them.
+        await expect(push(before)).rejects.toMatchObject({ statusCode: 403 });
+        expect(await rows('SELECT op_id FROM change_log')).toEqual([{ op_id: before.stamp.opId }]);
+        expect(await rows('SELECT id, deleted FROM s_kv')).toEqual([{ id: 'before', deleted: 0 }]);
+        expect(await rows('SELECT value FROM server_version_counter')).toEqual([{ value: 1 }]);
+    });
+
+    it('moves a cursor for a viewer but not for a removed member', async () => {
+        await push(op('one'), op('two'));
+        const move = (version: number) => adapter.updateCursor(event, { scope, historyIncarnation, version, deviceId: 'phone' });
+        await run("UPDATE workspace_members SET role = 'viewer'");
+        await move(1);
+        const pending = move(2);
+        await Promise.all([run('DELETE FROM workspace_members'), expect(pending).rejects.toMatchObject({ statusCode: 403 })]);
+        expect(await rows('SELECT last_seen_version FROM device_cursors')).toEqual([{ last_seen_version: 1 }]);
+    });
+
+    it('accepts a trusted server push that has no session user', async () => {
+        await run('DELETE FROM workspace_members');
+        const result = await adapter.push({ context: {} } as unknown as H3Event, { scope, historyIncarnation, ops: [op('server')] });
+        expect(result.results[0]).toMatchObject({ success: true, applied: true });
+    });
+
     it('selects one default workspace across simultaneous first tabs and a lost response', async () => {
         const auth = new SqliteAuthWorkspaceStore();
         const { userId } = await auth.getOrCreateUser({ provider: 'fixture', providerUserId: 'audit' });
@@ -157,8 +193,8 @@ describe.each(['native', 'd1'])('%s sync reliability', driver => {
         expect(await auth.getOrCreateDefaultWorkspace(userId)).toMatchObject({
             workspaceId: workspaces[0]!.workspaceId, created: false,
         });
-        expect(await rows('SELECT id FROM workspaces')).toHaveLength(1);
-        expect(await rows('SELECT id FROM workspace_members')).toHaveLength(1);
+        expect(await rows('SELECT id FROM workspaces WHERE owner_user_id = ?', userId)).toHaveLength(1);
+        expect(await rows('SELECT id FROM workspace_members WHERE user_id = ?', userId)).toHaveLength(1);
     });
 
     it('bounds single-copy winners, preserves legacy responses and splits repeated claims without allocating versions', async () => {
@@ -242,6 +278,7 @@ describe('file-backed WAL and transaction ownership', () => {
         directory = await mkdtemp(join(tmpdir(), 'or3-sync-wal-'));
         path = join(directory, 'sync.db');
         await setup(path);
+        await seedMembers(scope.workspaceId, 'owner');
     });
     afterEach(async () => {
         await destroySqliteDb();
@@ -256,8 +293,7 @@ describe('file-backed WAL and transaction ownership', () => {
     }
 
     it.each(['admin-first', 'push-first'])('publishes only durable receipts after a last-owner rollback (%s)', async order => {
-        await run("INSERT INTO workspaces(id,name,owner_user_id) VALUES ('audit','Audit','owner')");
-        await run("INSERT INTO workspace_members(id,user_id,workspace_id,role) VALUES ('member','owner','audit','owner')");
+        await run("UPDATE workspace_members SET role = 'owner'");
         const admin = createSqliteWorkspaceAccessStore();
         const remove = () => admin.removeMember({ workspaceId: 'audit', userId: 'owner' });
         const write = thread();
