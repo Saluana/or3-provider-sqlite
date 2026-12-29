@@ -4,9 +4,13 @@ SQLite sync and workspace store provider for OR3 Chat. Provides a lightweight, s
 
 Requires **Node.js 24.22.1 or newer on the 24.x line**, matching OR3 Chat. Development and CI pin **24.24.0** in `.node-version`.
 
+## 0.0.42 release notes
+
+History and snapshot pagination now seek into existing indexes. Shared plugin and webhook writes wait for unrelated transactions, and storage cleanup accounts for expired reservations and pending removals. The migration list is unchanged from 0.0.41.
+
 ## Test the inbox with a matching OR3 Chat checkout
 
-The published SQLite pin in OR3 Chat predates the inbox. For local or CI tests,
+For local or CI tests against provider source,
 use a provider checkout with migration 042, `agentTools` and Muse recovery support. From the host checkout, adjust the example provider path and run
 
 ```sh
@@ -28,7 +32,7 @@ Migration `042_agent_tools` adds `mcp_agent_tools` and `mcp_tool_calls`. Existin
 
 Replying, stopping or erasing removes call data. Revoking the connection also removes its grants. Restore the backup to downgrade.
 
-## Unreleased agent inbox
+## Agent inbox
 
 Requires an OR3 host with the agent inbox contract, `server/mcp/store.ts`: [Saluana/or3-chat commit `8b74992cfa3d39e3126fdef3fb5d7159c0707479`](https://github.com/Saluana/or3-chat/commit/8b74992cfa3d39e3126fdef3fb5d7159c0707479) or later. An older host cannot build with this version. Update OR3 and the provider together.
 
