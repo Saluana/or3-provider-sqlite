@@ -62,7 +62,7 @@ export class SqliteRateLimitProvider implements RateLimitProvider {
                 allowed: true,
                 remaining: config.maxRequests - row.count - 1,
             };
-        })();
+        }).immediate();
     }
 
     async getStats(

@@ -125,7 +125,7 @@ class SqliteConnectStore implements ConnectStore {
                 input.now,
                 input.now
             );
-        })();
+        }).immediate();
     }
 
     async getAuthorizationByDeviceHash(
@@ -233,7 +233,7 @@ class SqliteConnectStore implements ConnectStore {
             }
 
             return toAuthorizationRecord(row);
-        })();
+        }).immediate();
     }
 
     async getAuthorizationByUserHash(
@@ -375,7 +375,7 @@ class SqliteConnectStore implements ConnectStore {
                 );
             }
             return { environment_id: environment.id };
-        })();
+        }).immediate();
     }
 
     async reserveAuthorization(
@@ -512,7 +512,7 @@ class SqliteConnectStore implements ConnectStore {
             return toEnvironmentRecord(
                 requireEnvironmentById(db, environment.id)
             );
-        })();
+        }).immediate();
     }
 
     async claimNextEnvironmentLifecycle(
@@ -609,7 +609,7 @@ class SqliteConnectStore implements ConnectStore {
             return toEnvironmentRecord(
                 requireEnvironmentById(db, candidate.id)
             );
-        })();
+        }).immediate();
     }
 
     async saveEnvironmentRelayProgress(
@@ -710,7 +710,7 @@ class SqliteConnectStore implements ConnectStore {
                 );
             }
             return true;
-        })();
+        }).immediate();
     }
 
     async beginEnvironmentRevocation(
@@ -800,7 +800,7 @@ class SqliteConnectStore implements ConnectStore {
                     requireEnvironmentById(db, input.environmentId)
                 ),
             };
-        })();
+        }).immediate();
     }
 
     async abandonEnvironmentProvisioning(
@@ -843,7 +843,7 @@ class SqliteConnectStore implements ConnectStore {
             return changed.changes === 1
                 ? toEnvironmentRecord(requireEnvironmentById(db, environmentId))
                 : null;
-        })();
+        }).immediate();
     }
 
     async completeEnvironmentRevocation(
@@ -896,7 +896,7 @@ class SqliteConnectStore implements ConnectStore {
                 )
                 .run(now, now, environmentId, claimToken);
             return result.changes === 1;
-        })();
+        }).immediate();
     }
 
     async recordEnvironmentLifecycleFailure(
@@ -1026,7 +1026,7 @@ class SqliteConnectStore implements ConnectStore {
                     environmentId
                 );
             return result.changes === 1;
-        })();
+        }).immediate();
     }
 
     async purgeConnectRecords(
@@ -1062,7 +1062,7 @@ class SqliteConnectStore implements ConnectStore {
                 )
                 .run(input.revokedEnvironmentUpdatedBefore, batchSize).changes;
             return { authorizations, environments };
-        })();
+        }).immediate();
     }
 
     async rotateAuthorizationCredential(

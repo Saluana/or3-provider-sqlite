@@ -557,8 +557,8 @@ class SqliteWebhookStore implements WebhookStore {
                 UPDATE webhook_delivery_logs
                 SET status = ?, attempt = ?, http_status = ?, error_message = ?, response_body = ?,
                     duration_ms = ?, next_retry_at = ?, claimed_by = ?, claimed_at = ?
-                -- A dispatcher may finish after another worker cancelled its claim.
-                WHERE id = ? AND (status <> 'cancelled' OR ? = 'cancelled')
+                -- A stale dispatcher can finish after a replacement settled the delivery.
+                WHERE id = ? AND (status IN ('pending', 'in_flight') OR status = ?)
             `
             )
             .run(
@@ -665,7 +665,8 @@ class SqliteWebhookStore implements WebhookStore {
             return claimedRows;
         });
 
-        return claim();
+        // Reserve the write before selecting rows to avoid a stale WAL snapshot.
+        return claim.immediate();
     }
 
     async resetStaleInFlightDeliveries(olderThanMs: number): Promise<number> {
