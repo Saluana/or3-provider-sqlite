@@ -199,6 +199,7 @@ export type registerBackgroundJobProvider<T = any, U = any, V = any, W = any, X 
 export const registerBackgroundJobProvider: any = undefined;
 export type registerConnectStore<T = any, U = any, V = any, W = any, X = any> = any;
 export const registerConnectStore: any = undefined;
+export declare const registerInboxStore: (item: unknown) => void;
 export type registerPluginConnectionStore<T = any, U = any, V = any, W = any, X = any> = any;
 export const registerPluginConnectionStore: any = undefined;
 export type registerProviderAdminAdapter<T = any, U = any, V = any, W = any, X = any> = any;
@@ -279,4 +280,3 @@ export type WorkspaceSettingsStore<T = any, U = any, V = any, W = any, X = any> 
 export const WorkspaceSettingsStore: any = undefined;
 export type WorkspaceSummary<T = any, U = any, V = any, W = any, X = any> = any;
 export const WorkspaceSummary: any = undefined;
-export declare const registerInboxStore: (item: unknown) => void;
