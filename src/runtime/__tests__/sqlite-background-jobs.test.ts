@@ -4,6 +4,7 @@ import { validSyncPayload } from '../../../test/support/sync-payload';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { setImmediate } from 'node:timers';
 import { join } from 'node:path';
 import { destroySqliteDb, getRawDb, getSqliteDb, initializeSqliteDb } from '#sqlite-runtime/server/db/kysely';
 import { runMigrations } from '#sqlite-runtime/server/db/migrate';
@@ -2911,6 +2912,34 @@ describe('SQLite durable request usage', () => {
         expect(await provider.renewJobLease(id, 'worker-a', expiry, expiry + 1_000)).toBe(false);
         vi.mocked(Date.now).mockReturnValue(expiry);
         expect(await provider.renewJobLease(id, 'worker-a', now, expiry + 1_000)).toBe(false);
+        expect(await provider.claimJob(id, 'worker-b', expiry, expiry + 1_000)).toMatchObject({ leaseOwner: 'worker-b' });
+    });
+
+    it('checks the worker lease after queued writes acquire the native connection', async () => {
+        const id = await provider.createJob({ ...params, execution });
+        const now = Date.now();
+        const expiry = now + 1_000;
+        await provider.claimJob(id, 'worker-a', now, expiry);
+
+        // Queue while the lease is valid, then expire it before releasing the connection.
+        const writes: Promise<unknown>[] = [];
+        await getSqliteDb().transaction().execute(async () => {
+            writes.push(
+                expect(provider.renewJobLease(id, 'worker-a', now, expiry + 1_000)).resolves.toBe(false),
+                expect(provider.updateJob(id, { leaseOwner: 'worker-a', contentChunk: 'late' }))
+                    .rejects.toMatchObject({ name: 'BackgroundJobLeaseLostError' }),
+                expect(provider.updateJobExecution(id, execution, 'worker-a')).resolves.toBe(false),
+                expect(provider.beginDelegationDispatch(id, 'worker-a')).resolves.toBeNull(),
+                expect(provider.saveTerminalSnapshot(id, {
+                    status: 'complete', content: 'late', reasoning: '', completedAt: now,
+                }, 'worker-a')).resolves.toBe(false),
+                expect(provider.completeJob(id, 'late', 'worker-a'))
+                    .rejects.toMatchObject({ name: 'BackgroundJobLeaseLostError' }),
+            );
+            vi.mocked(Date.now).mockReturnValue(expiry);
+        });
+        await Promise.all(writes);
+        expect(await provider.getJob(id, params.userId)).toMatchObject({ status: 'streaming', leaseExpiresAt: expiry });
         expect(await provider.claimJob(id, 'worker-b', expiry, expiry + 1_000)).toMatchObject({ leaseOwner: 'worker-b' });
     });
 

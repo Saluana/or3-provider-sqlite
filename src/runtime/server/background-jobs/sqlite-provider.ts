@@ -104,14 +104,23 @@ function assertValidDelegationWait(
     return { execution, wait: parsed.data };
 }
 
+// Native statements may queue behind another transaction. Resolve clock
+// placeholders once per statement, after acquiring the connection, so a
+// worker cannot use time from before the wait to pass an expiry check.
+const statementTime = Symbol('statement time');
+function bindStatementTime(parameters: unknown[]): unknown[] {
+    if (!parameters.includes(statementTime)) return parameters;
+    const now = Date.now();
+    return parameters.map(value => value === statementTime ? now : value);
+}
+
 function appendLeaseOwnerFilter(
     where: string,
     values: unknown[],
-    leaseOwner: string | undefined,
-    leaseNow: () => number
+    leaseOwner: string | undefined
 ): string {
     if (leaseOwner) {
-        values.push(leaseOwner, leaseNow());
+        values.push(leaseOwner, statementTime);
         return `${where} AND lease_owner = ? AND lease_expires_at > ?`;
     }
     return `${where} AND lease_owner IS NULL`;
@@ -305,10 +314,10 @@ async function one<T>(
     statement: string,
     ...parameters: unknown[]
 ): Promise<T | undefined> {
-    if (isD1Driver()) return (await d1All<T>(statement, ...parameters))[0];
+    if (isD1Driver()) return (await d1All<T>(statement, ...bindStatementTime(parameters)))[0];
     return withNativeConnection(() => getRawDb()
         .prepare(statement)
-        .get(...parameters) as T | undefined);
+        .get(...bindStatementTime(parameters)) as T | undefined);
 }
 
 async function run(
@@ -316,12 +325,12 @@ async function run(
     ...parameters: unknown[]
 ): Promise<number> {
     if (isD1Driver()) {
-        const result = await d1Run(statement, ...parameters);
+        const result = await d1Run(statement, ...bindStatementTime(parameters));
         return result.meta?.changes ?? 0;
     }
     return withNativeConnection(() => getRawDb()
         .prepare(statement)
-        .run(...parameters).changes);
+        .run(...bindStatementTime(parameters)).changes);
 }
 
 function leaseLost(): Error {
@@ -752,7 +761,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
 
     async updateJob(jobId: string, update: JobUpdate): Promise<void> {
         const sets = ['last_activity_at = ?'];
-        const values: unknown[] = [Date.now()];
+        const values: unknown[] = [statementTime];
         if (update.contentChunk !== undefined) {
             sets.push('content = content || ?');
             values.push(update.contentChunk);
@@ -783,8 +792,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
         const where = appendLeaseOwnerFilter(
             "id = ? AND status = 'streaming'",
             values,
-            update.leaseOwner,
-            () => Date.now()
+            update.leaseOwner
         );
         const changes = await run(
             `UPDATE background_jobs SET ${sets.join(', ')} WHERE ${where}
@@ -797,7 +805,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                 `SELECT 1 FROM background_jobs WHERE id = ? AND status = 'streaming'
                    AND lease_owner = ? AND lease_expires_at > ?
                    AND json_type(execution_json, '$.cancellationRequestedAt') IS NOT NULL`,
-                jobId, update.leaseOwner, Date.now()
+                jobId, update.leaseOwner, statementTime
             );
             if (stopping) throw Object.assign(new Error('Job stopped by user'), { name: 'AbortError' });
             throw leaseLost();
@@ -827,16 +835,14 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
         error: string | null,
         leaseOwner?: string
     ): Promise<void> {
-        const now = Date.now();
-        const values: unknown[] = [status, now, now, error];
+        const values: unknown[] = [status, statementTime, statementTime, error];
         const contentSet = content === null ? '' : ', content = ?';
         if (content !== null) values.push(content);
         values.push(jobId);
         const where = appendLeaseOwnerFilter(
             "id = ? AND status = 'streaming'",
             values,
-            leaseOwner,
-            () => now
+            leaseOwner
         );
         const changes = await run(
             `UPDATE background_jobs SET status = ?, completed_at = ?, last_activity_at = ?,
@@ -848,7 +854,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
     }
 
     async abortJob(jobId: string, userId: string): Promise<boolean> {
-        return (await run(stopJob, Date.now(), jobId, userId)) > 0;
+        return (await run(stopJob, statementTime, jobId, userId)) > 0;
     }
 
     getAbortController(): undefined {
@@ -905,7 +911,6 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
 
     async beginDelegationDispatch(jobId: string, leaseOwner: string): Promise<DelegationDispatch | null> {
         if (isD1Driver()) throw new Error('Delegation dispatch is unavailable for D1');
-        const now = Date.now();
         const row = await one<{ execution_json: string }>(
             `UPDATE background_jobs SET execution_json = json_set(execution_json,
                 '$.delegationDispatchSequence', COALESCE(json_extract(execution_json, '$.delegationDispatchSequence'), 0) + 1,
@@ -922,7 +927,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                AND (json_type(execution_json, '$.delegationDispatchSequence') IS NULL OR
                     (json_type(execution_json, '$.delegationDispatchSequence') = 'integer'
                      AND json_extract(execution_json, '$.delegationDispatchSequence') BETWEEN 0 AND 9007199254740990))
-             RETURNING execution_json`, now, jobId, leaseOwner, now
+             RETURNING execution_json`, statementTime, jobId, leaseOwner, statementTime
         );
         return row ? DelegationDispatchSchema.parse(JSON.parse(row.execution_json).delegationDispatch) : null;
     }
@@ -934,7 +939,6 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
             execution.delegationRecoveryPolicy !== 'v1' || execution.delegationDispatchSequence !== sequence ||
             execution.delegationDispatch !== undefined || execution.cancellationRequestedAt !== undefined ||
             execution.delegationWait !== undefined || execution.clientToolCall !== undefined) return false;
-        const now = Date.now();
         return (await run(`UPDATE background_jobs SET execution_json = ?, tool_calls_json = ?, last_activity_at = ?
             WHERE id = ? AND status = 'streaming' AND lease_owner = ? AND lease_expires_at > ?
               AND COALESCE(history_phase, 'ready') = 'ready'
@@ -946,7 +950,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
               AND json_extract(execution_json, '$.delegationDispatch.sequence') = ?
               AND json_extract(execution_json, '$.delegationDefaults') IS json_extract(?, '$.delegationDefaults')
               AND json_type(execution_json, '$.cancellationRequestedAt') IS NULL`,
-            json(execution), json(toolCalls), now, jobId, leaseOwner, now, execution.workspaceId, sequence, sequence, json(execution))) > 0;
+            json(execution), json(toolCalls), statementTime, jobId, leaseOwner, statementTime, execution.workspaceId, sequence, sequence, json(execution))) > 0;
     }
 
     async parkDelegationWait(
@@ -955,11 +959,10 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
         execution: BackgroundJobExecution,
         toolCalls: BackgroundJob['tool_calls']
     ): Promise<boolean> {
-        const now = Date.now();
         const parsed = DelegationWaitSchema.safeParse(execution.delegationWait);
         if (!parsed.success || execution.version !== 1 || execution.delegationRecoveryPolicy !== 'v1' ||
             (execution.delegationDispatchSequence !== undefined && (!Number.isSafeInteger(execution.delegationDispatchSequence) || execution.delegationDispatchSequence < 0)) || execution.clientToolCall ||
-            execution.cancellationRequestedAt !== undefined || execution.delegationDispatch || parsed.data.expiredAt !== undefined || parsed.data.deadlineAt <= now)
+            execution.cancellationRequestedAt !== undefined || execution.delegationDispatch || parsed.data.expiredAt !== undefined || parsed.data.deadlineAt <= Date.now())
             throw new Error('Invalid delegation wait checkpoint');
         const config = getJobConfig();
         const row = await one<{ id: string }>(
@@ -983,7 +986,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                     AND user_id = (SELECT user_id FROM background_jobs WHERE id = ?)
                     AND ${parkedExecution}) < ?
              RETURNING id`,
-            json(execution), json(toolCalls), parsed.data.deadlineAt, now, jobId, leaseOwner, now, execution.workspaceId, json(execution), execution.delegationDispatchSequence ?? 0,
+            json(execution), json(toolCalls), parsed.data.deadlineAt, statementTime, jobId, leaseOwner, statementTime, execution.workspaceId, json(execution), execution.delegationDispatchSequence ?? 0,
             config.maxConcurrentJobs, jobId, config.maxConcurrentJobsPerUser
         );
         return Boolean(row);
@@ -1087,7 +1090,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                 execution_json = json_set(execution_json, '$.delegationQuarantinedAt', ?),
                 lease_owner = NULL, lease_expires_at = NULL
                 WHERE id = ? AND status IN ('streaming', 'complete', 'error', 'aborted') AND lease_owner = ?
-                  AND lease_expires_at > ?`, now, row.id, leaseOwner, Date.now());
+                  AND lease_expires_at > ?`, now, row.id, leaseOwner, statementTime);
             if (!changed) throw leaseLost();
         };
         let job: BackgroundJob;
@@ -1479,18 +1482,17 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
         leaseExpiresAt: number
     ): Promise<boolean> {
         // Neither a stale heartbeat nor a clock rollback can revive an expired lease.
-        const now = Math.max(heartbeatAt, Date.now());
         return (
             (await run(
-                `UPDATE background_jobs SET lease_expires_at = ?, last_activity_at = ?
+                `UPDATE background_jobs SET lease_expires_at = ?, last_activity_at = MAX(?, ?)
              WHERE id = ? AND (status = 'streaming' OR delegation_wait_active = 1 OR json_type(execution_json, '$.delegationWait') IS NOT NULL)
                AND lease_owner = ?
-               AND lease_expires_at > ?`,
+               AND lease_expires_at > MAX(?, ?)`,
                 leaseExpiresAt,
-                now,
+                heartbeatAt, statementTime,
                 jobId,
                 leaseOwner,
-                now
+                heartbeatAt, statementTime
             )) > 0
         );
     }
@@ -1509,11 +1511,11 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                AND json_extract(execution_json, '$.delegationDefaults') IS json_extract(?, '$.delegationDefaults')
                AND lease_expires_at > ?`,
                 json(execution),
-                Date.now(),
+                statementTime,
                 jobId,
                 leaseOwner,
                 json(execution),
-                Date.now()
+                statementTime
             )) > 0
         );
     }
@@ -1525,7 +1527,6 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
         claimToken: string,
         claimExpiresAt: number
     ): Promise<BackgroundJob | null> {
-        const now = Date.now();
         const row = await one<JobRow>(
             `UPDATE background_jobs SET
                 execution_json = json_set(
@@ -1543,11 +1544,11 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
              RETURNING *`,
             claimToken,
             claimExpiresAt,
-            now,
+            statementTime,
             jobId,
             userId,
             callId,
-            now
+            statementTime
         );
         return row ? toJob(row) : null;
     }
@@ -1560,7 +1561,6 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
         execution: BackgroundJobExecution,
         toolCalls: BackgroundJob['tool_calls']
     ): Promise<boolean> {
-        const now = Date.now();
         return (
             (await run(
                 `UPDATE background_jobs SET execution_json = ?, tool_calls_json = ?,
@@ -1572,13 +1572,13 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
                    AND COALESCE(json_extract(execution_json, '$.clientToolCall.claimExpiresAt'), 0) > ?`,
                 json(execution),
                 json(toolCalls),
-                now,
+                statementTime,
                 jobId,
                 userId,
                 callId,
                 claimToken,
                 json(execution),
-                now
+                statementTime
             )) > 0
         );
     }
@@ -1601,7 +1601,7 @@ export class SqliteBackgroundJobProvider implements BackgroundJobProvider {
         let where = "id = ? AND status = 'streaming'";
         if (snapshot.status !== 'aborted') where += " AND json_type(execution_json, '$.cancellationRequestedAt') IS NULL";
         values.push(jobId);
-        where = appendLeaseOwnerFilter(where, values, leaseOwner, () => Date.now());
+        where = appendLeaseOwnerFilter(where, values, leaseOwner);
         return (
             (await run(
                 `UPDATE background_jobs SET status = ?, content = ?, reasoning = ?,
