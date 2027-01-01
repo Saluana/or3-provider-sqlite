@@ -151,6 +151,7 @@ it('advances history and change cursors past a reply larger than the page budget
     expect(store.page(id, changes.cursor).turns.map(t => t.clientId)).toEqual(['second']);
     const recent = store.page(id);
     expect(recent.turns.map(t => t.clientId)).toEqual(['second']);
+    if (!('older' in recent) || !recent.older) throw new Error('Expected an older inbox page cursor');
     expect(store.page(id, undefined, recent.older).turns.map(t => t.clientId)).toEqual(['first']);
 });
 
