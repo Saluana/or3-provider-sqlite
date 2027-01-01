@@ -134,6 +134,26 @@ it('pages 1000 turns for concurrent readers without leaking unrelated content', 
     expect(() => s.send(id,'1','q')).toThrow('conflict');
 });
 
+it('advances history and change cursors past a reply larger than the page budget', async () => {
+    const store = await open();
+    const id = activate(store);
+    const start = store.page(id).cursor;
+    const large = 'a'.repeat(2 * 1024 * 1024 + 1);
+    const first = store.send(id, 'first', 'file');
+    store.read(id);
+    const receipt = store.reply(id, first.requestId, large);
+    expect(store.reply(id, first.requestId, large)).toBe(receipt);
+    store.send(id, 'second', 'next');
+    const changes = store.page(id, start);
+    expect(changes.more).toBe(true);
+    expect(changes.turns.length).toBe(1);
+    expect(changes.turns[0]?.reply?.text === large).toBe(true);
+    expect(store.page(id, changes.cursor).turns.map(t => t.clientId)).toEqual(['second']);
+    const recent = store.page(id);
+    expect(recent.turns.map(t => t.clientId)).toEqual(['second']);
+    expect(store.page(id, undefined, recent.older).turns.map(t => t.clientId)).toEqual(['first']);
+});
+
 it('restores an older physical backup offline and discards all authority before reopening', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'inbox-restore-'));
     const path = join(dir, 'live.sqlite');

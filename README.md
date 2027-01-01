@@ -317,6 +317,9 @@ Ordered migrations create and evolve all tables:
   and disconnect keeps history. The host vault owns routine credentials. Include both SQLite and
   the vault in coordinated backups. Message text and sent attachments are readable by the server. OR3 stores compressed images
   and extracted text with the question in the same turn. They share its retention and deletion rules.
+  Compatible hosts store up to four reply files totaling 2 MiB with the answer and receipt.
+  These files are readable by the server and remain available after disconnect until history is deleted or expires.
+  No additional SQLite migration is required.
   Muse grants last 30 days from approval or the last successful refresh. The host uses
   `renewMuse` to advance the live grant, sealed OAuth grant and opt-in signal together.
   `queuedMuse` checks the waiting request without fetching it or renewing access.

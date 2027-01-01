@@ -291,10 +291,20 @@ export function createInboxStore(db: SqliteRawDatabase = getRawDb()) {
                 if ((after || before) && (agent !== id || Number(epoch) !== g.epoch || !Number.isSafeInteger(n) || n < 0 || n > g.sequence))
                     return { turns: [], reset: true, more: false, cursor: cursor(g.sequence) };
                 const order = after ? 'changed>? ORDER BY changed' : 'position<? ORDER BY position DESC';
-                const rows = db.prepare('SELECT * FROM mcp_turns LEFT JOIN mcp_reads USING(request) WHERE agent=? AND question IS NOT NULL AND ' + order + ' LIMIT 26')
-                    .all(id, after || before ? n : g.sequence + 1) as Row[];
-                const more = rows.length > 25;
-                if (more) rows.pop();
+                // Stream rows so a page of large file replies never buffers all 26.
+                // Always include the first turn, even when it alone exceeds the budget.
+                const batch = db.prepare('SELECT * FROM mcp_turns LEFT JOIN mcp_reads USING(request) WHERE agent=? AND question IS NOT NULL AND ' + order + ' LIMIT 26')
+                    .iterate(id, after || before ? n : g.sequence + 1) as IterableIterator<Row>;
+                const rows: Row[] = [];
+                let size = 0, more = false;
+                for (const row of batch) {
+                    size += Buffer.byteLength(row.question) + Buffer.byteLength(row.answer ?? '');
+                    if (rows.length === 25 || (rows.length > 0 && size > 2 * 1024 * 1024)) {
+                        more = true;
+                        break;
+                    }
+                    rows.push(row);
+                }
                 if (!after) rows.reverse();
                 return { turns: rows.map(turn), more: !!after && more,
                     cursor: cursor(after && more ? rows.at(-1)!.changed : g.sequence),
